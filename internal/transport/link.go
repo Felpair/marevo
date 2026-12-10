@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // DatagramLink is a Link to one peer over a shared PacketConn.
@@ -146,8 +147,9 @@ func (l *StreamLink) Props() LinkProps {
 }
 
 // WritePacket writes header and packet with one Write call so concurrent
-// writers never interleave. Context cancellation is not observed during a
-// blocked Write: close the link to abort it.
+// writers never interleave. If the stream supports deadlines (net.Conn),
+// ctx cancellation aborts a blocked Write; the link is then closed, since
+// half a packet may already be on the wire.
 func (l *StreamLink) WritePacket(ctx context.Context, p []byte) error {
 	switch {
 	case len(p) == 0:
@@ -165,20 +167,28 @@ func (l *StreamLink) WritePacket(ctx context.Context, p []byte) error {
 	}
 	l.wbuf = binary.BigEndian.AppendUint16(l.wbuf[:0], uint16(len(p)))
 	l.wbuf = append(l.wbuf, p...)
+	if d, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		defer unblockOnDone(ctx, d.SetWriteDeadline)()
+	}
 	_, err := l.rwc.Write(l.wbuf)
-	return l.mapErr(err)
+	return l.ctxErr(ctx, err)
 }
 
 // ReadPacket reads the next length-prefixed packet. A stream that ends in
 // the middle of a packet yields io.ErrUnexpectedEOF; a clean end yields io.EOF.
-// Context cancellation is checked between packets only.
+// With deadline support, ctx cancellation aborts a blocked read and closes
+// the link (the stream position is no longer known); without it, ctx is
+// checked between packets only.
 func (l *StreamLink) ReadPacket(ctx context.Context) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if d, ok := l.rwc.(interface{ SetReadDeadline(time.Time) error }); ok {
+		defer unblockOnDone(ctx, d.SetReadDeadline)()
+	}
 	var h [streamHeader]byte
 	if _, err := io.ReadFull(l.r, h[:]); err != nil {
-		return nil, l.mapErr(err)
+		return nil, l.ctxErr(ctx, err)
 	}
 	n := int(binary.BigEndian.Uint16(h[:]))
 	if n == 0 {
@@ -188,7 +198,7 @@ func (l *StreamLink) ReadPacket(ctx context.Context) ([]byte, error) {
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
-		return nil, l.mapErr(err)
+		return nil, l.ctxErr(ctx, err)
 	}
 	return l.buf[:n], nil
 }
@@ -205,4 +215,17 @@ func (l *StreamLink) mapErr(err error) error {
 		return ErrClosed
 	}
 	return err
+}
+
+// ctxErr maps an I/O error. A deadline hit because ctx ended leaves the
+// stream in an unknown position, so the link is closed.
+func (l *StreamLink) ctxErr(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if cerr := deadlineCause(ctx, err); cerr != nil {
+		_ = l.Close()
+		return cerr
+	}
+	return l.mapErr(err)
 }

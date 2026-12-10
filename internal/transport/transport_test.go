@@ -233,6 +233,35 @@ func TestStreamLinkRejects(t *testing.T) {
 	}
 }
 
+func TestStreamLinkContextCancel(t *testing.T) {
+	a, b := net.Pipe() // synchronous: Write blocks until the other side reads
+	defer b.Close()
+	l := NewStreamLink(a)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := l.WritePacket(ctx, []byte("nobody reads")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("write: want DeadlineExceeded, got %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("blocked write not aborted")
+	}
+	// Half a packet may be on the wire: the link must be closed.
+	if err := l.WritePacket(context.Background(), []byte{1}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("link still open after aborted write: %v", err)
+	}
+
+	c, d := net.Pipe()
+	defer d.Close()
+	r := NewStreamLink(c)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel2()
+	if _, err := r.ReadPacket(ctx2); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("read: want DeadlineExceeded, got %v", err)
+	}
+}
+
 func FuzzStreamLinkRead(f *testing.F) {
 	f.Add([]byte{0, 3, 1, 2, 3, 0, 1, 9})
 	f.Add([]byte{0, 0})

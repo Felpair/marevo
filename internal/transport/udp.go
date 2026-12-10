@@ -81,16 +81,36 @@ func (u *UDPConn) mapErr(ctx context.Context, err error) error {
 		return nil
 	case u.closed.Load() || errors.Is(err, net.ErrClosed):
 		return ErrClosed
-	case errors.Is(err, os.ErrDeadlineExceeded) && ctx.Err() != nil:
-		return ctx.Err()
+	}
+	if cerr := deadlineCause(ctx, err); cerr != nil {
+		return cerr
 	}
 	return err
+}
+
+// deadlineCause returns the context error if err is a socket deadline hit
+// caused by ctx. The socket timer may fire a moment before ctx's own timer,
+// so a passed ctx deadline counts even while ctx.Err() is still nil.
+func deadlineCause(ctx context.Context, err error) error {
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		return nil
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // unblockOnDone makes a blocking socket call return when ctx is done by
 // moving the deadline into the past. The returned func must be called
 // after the blocking call; it also clears the deadline.
 func unblockOnDone(ctx context.Context, setDeadline func(time.Time) error) func() {
+	if ctx.Done() == nil {
+		return func() {} // context.Background: nothing to watch
+	}
 	if d, ok := ctx.Deadline(); ok {
 		_ = setDeadline(d)
 	}

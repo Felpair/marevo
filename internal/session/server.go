@@ -1,0 +1,269 @@
+package session
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net/netip"
+	"sync"
+	"time"
+
+	"github.com/Felpair/marevo/internal/crypto"
+	"github.com/Felpair/marevo/internal/transport"
+)
+
+var netipZero netip.AddrPort
+
+// ServerConfig configures a Server.
+type ServerConfig struct {
+	Static crypto.KeyPair
+	// Authorize decides whether a client key may connect. Required.
+	Authorize func(PeerKey) bool
+	// MaxClockSkew bounds the difference between the client's handshake
+	// timestamp and the server clock (УС-03). Default 120s.
+	MaxClockSkew time.Duration
+	// MTU of per-client links; 0 means transport.DefaultDatagramPayload.
+	MTU         int
+	Timers      Timers
+	QueueSize   int
+	AcceptQueue int              // default 64
+	Now         func() time.Time // default time.Now
+	Rand        io.Reader        // default crypto/rand
+}
+
+// AllowList returns an Authorize func accepting exactly these keys.
+func AllowList(keys ...PeerKey) func(PeerKey) bool {
+	set := make(map[PeerKey]struct{}, len(keys))
+	for _, k := range keys {
+		set[k] = struct{}{}
+	}
+	return func(k PeerKey) bool { _, ok := set[k]; return ok }
+}
+
+// Server accepts sessions on one datagram socket. All packets are read by
+// a single dispatcher goroutine (Serve) and routed by receiver index, so a
+// client may change its address without a new handshake.
+//
+// The server never answers a packet it cannot authenticate: unknown keys,
+// bad handshakes and garbage get silence, which makes the port look closed
+// to active probes.
+type Server struct {
+	conn transport.PacketConn
+	cfg  ServerConfig
+
+	mu      sync.Mutex
+	byIndex map[uint32]*Session
+	byPeer  map[PeerKey]*Session
+	lastTS  map[PeerKey]int64
+
+	accept    chan *Session
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func NewServer(conn transport.PacketConn, cfg ServerConfig) (*Server, error) {
+	if cfg.Authorize == nil {
+		return nil, errors.New("session: ServerConfig.Authorize is required")
+	}
+	if cfg.MaxClockSkew <= 0 {
+		cfg.MaxClockSkew = 120 * time.Second
+	}
+	if cfg.AcceptQueue <= 0 {
+		cfg.AcceptQueue = 64
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return &Server{
+		conn:    conn,
+		cfg:     cfg,
+		byIndex: map[uint32]*Session{},
+		byPeer:  map[PeerKey]*Session{},
+		lastTS:  map[PeerKey]int64{},
+		accept:  make(chan *Session, cfg.AcceptQueue),
+		done:    make(chan struct{}),
+	}, nil
+}
+
+// Serve reads packets until ctx is done or the server is closed.
+func (s *Server) Serve(ctx context.Context) error {
+	buf := make([]byte, transport.MaxPacketSize)
+	for {
+		n, from, err := s.conn.ReadFrom(ctx, buf)
+		if err != nil {
+			select {
+			case <-s.done:
+				return nil
+			default:
+			}
+			return err
+		}
+		pkt := buf[:n]
+		switch packetType(pkt) {
+		case typeInit:
+			s.handleInit(ctx, pkt, from)
+		case typeData:
+			if len(pkt) < dataHeaderSize {
+				continue
+			}
+			s.mu.Lock()
+			sess := s.byIndex[binary.BigEndian.Uint32(pkt[4:8])]
+			s.mu.Unlock()
+			if sess != nil {
+				sess.handleData(pkt, from)
+			}
+		}
+	}
+}
+
+func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort) {
+	if len(pkt) != initSize {
+		return
+	}
+	hs, err := crypto.NewHandshake(crypto.Config{Prologue: prologue, Static: s.cfg.Static, Rand: s.cfg.Rand})
+	if err != nil {
+		return
+	}
+	// Note: this costs two X25519 operations before the client is known;
+	// the DoS cookie (УС-04) will gate it under load.
+	payload, _, _, err := hs.ReadMessage(nil, pkt[initHeaderSize:])
+	if err != nil || len(payload) != initPayloadSize {
+		return
+	}
+	var peer PeerKey
+	copy(peer[:], hs.PeerStatic())
+	if !s.cfg.Authorize(peer) {
+		return
+	}
+
+	ts := int64(binary.BigEndian.Uint64(payload[:8]))
+	clientIndex := binary.BigEndian.Uint32(payload[8:])
+	if skew := s.cfg.Now().UnixNano() - ts; skew > int64(s.cfg.MaxClockSkew) || -skew > int64(s.cfg.MaxClockSkew) {
+		return
+	}
+
+	s.mu.Lock()
+	if ts <= s.lastTS[peer] { // replayed or reordered message 1
+		s.mu.Unlock()
+		return
+	}
+	s.lastTS[peer] = ts
+	local, err := s.newIndexLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return
+	}
+
+	var rp [respPayloadSize]byte
+	binary.BigEndian.PutUint32(rp[:], local)
+	hdr := []byte{typeResp, 0, 0, 0, 0, 0, 0, 0}
+	binary.BigEndian.PutUint32(hdr[4:], clientIndex)
+	msg, send, recv, err := hs.WriteMessage(hdr, rp[:])
+	if err != nil {
+		s.releaseIndex(local)
+		return
+	}
+	link, err := transport.NewDatagramLink(s.conn, from, transport.DatagramLinkConfig{MTU: s.cfg.MTU})
+	if err != nil {
+		s.releaseIndex(local)
+		return
+	}
+	sess := newSession(sessionParams{
+		local: local, remote: clientIndex, peer: peer,
+		send: send, recv: recv, link: link,
+		timers: s.cfg.Timers, queue: s.cfg.QueueSize, now: s.cfg.Now,
+	})
+	sess.onClose = append(sess.onClose, func() { s.forget(sess) })
+
+	s.mu.Lock()
+	old := s.byPeer[peer]
+	s.byIndex[local] = sess
+	s.byPeer[peer] = sess
+	s.mu.Unlock()
+	if old != nil {
+		old.closeLocal(ErrReplaced)
+	}
+
+	if err := link.WritePacket(ctx, msg); err != nil {
+		sess.closeLocal(err)
+		return
+	}
+	sess.start()
+	select {
+	case s.accept <- sess:
+	default:
+		sess.closeLocal(ErrAcceptQueueFull)
+	}
+}
+
+// newIndexLocked reserves a random unused index. s.mu must be held.
+func (s *Server) newIndexLocked() (uint32, error) {
+	for {
+		idx, err := randomIndex(s.cfg.Rand)
+		if err != nil {
+			return 0, err
+		}
+		if _, used := s.byIndex[idx]; !used {
+			s.byIndex[idx] = nil // reserved; lookups treat nil as unknown
+			return idx, nil
+		}
+	}
+}
+
+func (s *Server) releaseIndex(idx uint32) {
+	s.mu.Lock()
+	if s.byIndex[idx] == nil {
+		delete(s.byIndex, idx)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) forget(sess *Session) {
+	s.mu.Lock()
+	if s.byIndex[sess.localIndex] == sess {
+		delete(s.byIndex, sess.localIndex)
+	}
+	if s.byPeer[sess.peer] == sess {
+		delete(s.byPeer, sess.peer)
+	}
+	s.mu.Unlock()
+}
+
+// Accept returns the next established session.
+func (s *Server) Accept(ctx context.Context) (*Session, error) {
+	select {
+	case sess := <-s.accept:
+		return sess, nil
+	case <-s.done:
+		return nil, ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// SessionCount is the number of active sessions.
+func (s *Server) SessionCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.byPeer)
+}
+
+// Close closes the socket and all sessions.
+func (s *Server) Close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		close(s.done)
+		err = s.conn.Close()
+		s.mu.Lock()
+		all := make([]*Session, 0, len(s.byPeer))
+		for _, sess := range s.byPeer {
+			all = append(all, sess)
+		}
+		s.mu.Unlock()
+		for _, sess := range all {
+			sess.closeLocal(ErrClosed)
+		}
+	})
+	return err
+}

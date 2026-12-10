@@ -1,0 +1,468 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Felpair/marevo/internal/crypto"
+	"github.com/Felpair/marevo/internal/frame"
+	"github.com/Felpair/marevo/internal/transport"
+)
+
+func ctxT(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+type env struct {
+	srv       *Server
+	conn      *transport.UDPConn
+	srvKey    crypto.KeyPair
+	cliKey    crypto.KeyPair
+	addr      string
+	serveDone chan error
+}
+
+func newEnv(t *testing.T, mod func(*ServerConfig)) *env {
+	t.Helper()
+	e := &env{serveDone: make(chan error, 1)}
+	e.srvKey, _ = crypto.GenerateKeyPair(nil)
+	e.cliKey, _ = crypto.GenerateKeyPair(nil)
+	conn, err := transport.ListenUDP("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.conn = conn
+	e.addr = conn.LocalAddr().String()
+	cfg := ServerConfig{Static: e.srvKey, Authorize: AllowList(PeerKey(e.cliKey.Public))}
+	if mod != nil {
+		mod(&cfg)
+	}
+	e.srv, err = NewServer(conn, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { e.serveDone <- e.srv.Serve(context.Background()) }()
+	t.Cleanup(func() { e.srv.Close() })
+	return e
+}
+
+func (e *env) clientCfg() ClientConfig {
+	return ClientConfig{
+		Static:           e.cliKey,
+		ServerStatic:     e.srvKey.Public[:],
+		HandshakeTimeout: 2 * time.Second,
+		RetryInterval:    100 * time.Millisecond,
+	}
+}
+
+// recLink wraps a link, records written packets and can drop some.
+type recLink struct {
+	transport.Link
+	mu      sync.Mutex
+	written [][]byte
+	drop    func(i int, p []byte) bool
+	n       int
+}
+
+func (l *recLink) WritePacket(ctx context.Context, p []byte) error {
+	l.mu.Lock()
+	i := l.n
+	l.n++
+	l.written = append(l.written, append([]byte(nil), p...))
+	drop := l.drop != nil && l.drop(i, p)
+	l.mu.Unlock()
+	if drop {
+		return nil
+	}
+	return l.Link.WritePacket(ctx, p)
+}
+
+func (l *recLink) packets(typ byte) [][]byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out [][]byte
+	for _, p := range l.written {
+		if packetType(p) == typ {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (e *env) dial(t *testing.T, cfg ClientConfig, drop func(int, []byte) bool) (*Session, *recLink) {
+	t.Helper()
+	l, err := transport.DialUDP(e.addr, transport.DatagramLinkConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl := &recLink{Link: l, drop: drop}
+	s, err := Dial(ctxT(t), rl, cfg)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s, rl
+}
+
+func data(id uint32, s string) frame.Frame {
+	return frame.Frame{Type: frame.Data, StreamID: id, Payload: []byte(s)}
+}
+
+func TestEcho(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, _ := e.dial(t, e.clientCfg(), nil)
+	srvSess, err := e.srv.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srvSess.Peer() != PeerKey(e.cliKey.Public) {
+		t.Fatal("server sees wrong client key")
+	}
+	go func() {
+		for {
+			f, err := srvSess.Recv(ctx)
+			if err != nil {
+				return
+			}
+			f.Payload = append([]byte("echo:"), f.Payload...)
+			_ = srvSess.Send(ctx, f)
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		msg := fmt.Sprintf("msg %d", i)
+		if err := cli.Send(ctx, data(1, msg)); err != nil {
+			t.Fatal(err)
+		}
+		f, err := cli.Recv(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(f.Payload) != "echo:"+msg || f.StreamID != 1 {
+			t.Fatalf("got %v %q", &f, f.Payload)
+		}
+	}
+}
+
+func TestSeveralFramesPerPacket(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, _ := e.dial(t, e.clientCfg(), nil)
+	srvSess, _ := e.srv.Accept(ctx)
+	if err := cli.Send(ctx, data(1, "a"), data(2, "b"), data(3, "c")); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []uint32{1, 2, 3} {
+		f, err := srvSess.Recv(ctx)
+		if err != nil || f.StreamID != want {
+			t.Fatalf("want stream %d, got %v %v", want, &f, err)
+		}
+	}
+}
+
+func TestUnauthorizedGetsSilence(t *testing.T) {
+	e := newEnv(t, nil)
+	cfg := e.clientCfg()
+	cfg.Static, _ = crypto.GenerateKeyPair(nil) // not on the allow list
+	cfg.HandshakeTimeout = 400 * time.Millisecond
+	l, _ := transport.DialUDP(e.addr, transport.DatagramLinkConfig{})
+	if _, err := Dial(ctxT(t), l, cfg); !errors.Is(err, ErrHandshakeTimeout) {
+		t.Fatalf("want ErrHandshakeTimeout, got %v", err)
+	}
+	if n := e.srv.SessionCount(); n != 0 {
+		t.Fatalf("server has %d sessions", n)
+	}
+}
+
+func TestWrongServerKey(t *testing.T) {
+	e := newEnv(t, nil)
+	cfg := e.clientCfg()
+	other, _ := crypto.GenerateKeyPair(nil)
+	cfg.ServerStatic = other.Public[:]
+	cfg.HandshakeTimeout = 400 * time.Millisecond
+	l, _ := transport.DialUDP(e.addr, transport.DatagramLinkConfig{})
+	if _, err := Dial(ctxT(t), l, cfg); !errors.Is(err, ErrHandshakeTimeout) {
+		t.Fatalf("want ErrHandshakeTimeout, got %v", err)
+	}
+}
+
+func TestClockSkewRejected(t *testing.T) {
+	e := newEnv(t, nil)
+	cfg := e.clientCfg()
+	cfg.Now = func() time.Time { return time.Now().Add(-10 * time.Minute) }
+	cfg.HandshakeTimeout = 400 * time.Millisecond
+	l, _ := transport.DialUDP(e.addr, transport.DatagramLinkConfig{})
+	if _, err := Dial(ctxT(t), l, cfg); !errors.Is(err, ErrHandshakeTimeout) {
+		t.Fatalf("want ErrHandshakeTimeout, got %v", err)
+	}
+}
+
+func TestHandshakeRetryOnLoss(t *testing.T) {
+	e := newEnv(t, nil)
+	// Lose the first two copies of message 1.
+	_, rl := e.dial(t, e.clientCfg(), func(i int, p []byte) bool {
+		return packetType(p) == typeInit && i < 2
+	})
+	if n := len(rl.packets(typeInit)); n < 3 {
+		t.Fatalf("expected at least 3 handshake attempts, got %d", n)
+	}
+	if _, err := e.srv.Accept(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rawSend sends bytes to the server from a fresh socket.
+func rawSend(t *testing.T, e *env, p []byte) *transport.UDPConn {
+	t.Helper()
+	c, err := transport.ListenUDP("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	if err := c.WriteTo(context.Background(), p, netip.MustParseAddrPort(e.addr)); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestInitReplayIgnored(t *testing.T) {
+	e := newEnv(t, nil)
+	_, rl := e.dial(t, e.clientCfg(), nil)
+	first, _ := e.srv.Accept(ctxT(t))
+
+	rawSend(t, e, rl.packets(typeInit)[0])
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if s, err := e.srv.Accept(ctx); err == nil {
+		t.Fatalf("replayed message 1 created session %d", s.LocalIndex())
+	}
+	if first.State() != StateActive {
+		t.Fatalf("original session disturbed: %v", first.Err())
+	}
+}
+
+func TestDataReplayDropped(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, rl := e.dial(t, e.clientCfg(), nil)
+	srvSess, _ := e.srv.Accept(ctx)
+	_ = cli.Send(ctx, data(1, "once"))
+	if _, err := srvSess.Recv(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pkts := rl.packets(typeData)
+	rawSend(t, e, pkts[len(pkts)-1])
+
+	short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if f, err := srvSess.Recv(short); err == nil {
+		t.Fatalf("replayed packet delivered: %q", f.Payload)
+	}
+}
+
+func TestRoaming(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, _ := e.dial(t, e.clientCfg(), nil)
+	srvSess, _ := e.srv.Accept(ctx)
+
+	// The client "moves": a fresh authenticated packet arrives from a new socket.
+	var pt []byte
+	pt, _ = frame.Append(pt, &frame.Frame{Type: frame.Data, StreamID: 1, Payload: []byte("moved")})
+	pkt, err := cli.seal(nil, pt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newSock := rawSend(t, e, pkt)
+	if f, err := srvSess.Recv(ctx); err != nil || string(f.Payload) != "moved" {
+		t.Fatalf("got %q %v", f.Payload, err)
+	}
+
+	// Replies must now go to the new address.
+	_ = srvSess.Send(ctx, data(1, "hi"))
+	buf := make([]byte, 2000)
+	n, _, err := newSock.ReadFrom(ctx, buf)
+	if err != nil || packetType(buf[:n]) != typeData {
+		t.Fatalf("new address got nothing: %v", err)
+	}
+}
+
+func TestForgedPacketDoesNotMoveAddress(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, _ := e.dial(t, e.clientCfg(), nil)
+	srvSess, _ := e.srv.Accept(ctx)
+	before := srvSess.link.(*transport.DatagramLink).Remote()
+
+	var pt []byte
+	pt, _ = frame.Append(pt, &frame.Frame{Type: frame.Data, StreamID: 1, Payload: []byte("x")})
+	pkt, _ := cli.seal(nil, pt)
+	pkt[len(pkt)-1] ^= 1 // break the tag
+	rawSend(t, e, pkt)
+	time.Sleep(100 * time.Millisecond)
+	if after := srvSess.link.(*transport.DatagramLink).Remote(); after != before {
+		t.Fatalf("forged packet moved peer from %v to %v", before, after)
+	}
+}
+
+func TestKeepaliveAndDeadPeer(t *testing.T) {
+	timers := Timers{Keepalive: 50 * time.Millisecond, DeadTimeout: 300 * time.Millisecond}
+	e := newEnv(t, func(c *ServerConfig) { c.Timers = timers })
+	cfg := e.clientCfg()
+	cfg.Timers = timers
+	cli, _ := e.dial(t, cfg, nil)
+	srvSess, _ := e.srv.Accept(ctxT(t))
+
+	time.Sleep(500 * time.Millisecond) // idle longer than DeadTimeout
+	if cli.State() != StateActive || srvSess.State() != StateActive {
+		t.Fatalf("pings did not keep the session alive: %v / %v", cli.Err(), srvSess.Err())
+	}
+	if cli.RTT() <= 0 {
+		t.Fatal("RTT not measured")
+	}
+
+	e.srv.Close() // server vanishes without a CLOSE frame reaching the client
+	select {
+	case <-cli.Done():
+		if !errors.Is(cli.Err(), ErrTimeout) && !errors.Is(cli.Err(), ErrPeerClosed) {
+			t.Fatalf("unexpected reason %v", cli.Err())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("dead peer not detected")
+	}
+}
+
+func TestPeerClose(t *testing.T) {
+	e := newEnv(t, nil)
+	cli, _ := e.dial(t, e.clientCfg(), nil)
+	srvSess, _ := e.srv.Accept(ctxT(t))
+	cli.Close()
+	select {
+	case <-srvSess.Done():
+		if !errors.Is(srvSess.Err(), ErrPeerClosed) {
+			t.Fatalf("want ErrPeerClosed, got %v", srvSess.Err())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not see CLOSE")
+	}
+	if err := cli.Send(context.Background(), data(1, "x")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("send after close: %v", err)
+	}
+	waitFor(t, func() bool { return e.srv.SessionCount() == 0 })
+}
+
+func TestReconnectReplacesOld(t *testing.T) {
+	e := newEnv(t, nil)
+	e.dial(t, e.clientCfg(), nil)
+	old, _ := e.srv.Accept(ctxT(t))
+	time.Sleep(time.Millisecond) // timestamps must grow
+	e.dial(t, e.clientCfg(), nil)
+	if _, err := e.srv.Accept(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(old.Err(), ErrReplaced) {
+		t.Fatalf("old session: %v", old.Err())
+	}
+	if n := e.srv.SessionCount(); n != 1 {
+		t.Fatalf("want 1 session, got %d", n)
+	}
+}
+
+func TestTooLarge(t *testing.T) {
+	e := newEnv(t, nil)
+	cli, _ := e.dial(t, e.clientCfg(), nil)
+	max := cli.MaxFramesSize() - frame.HeaderSize
+	if err := cli.Send(ctxT(t), frame.Frame{Type: frame.Data, StreamID: 1, Payload: make([]byte, max)}); err != nil {
+		t.Fatalf("max size rejected: %v", err)
+	}
+	if err := cli.Send(ctxT(t), frame.Frame{Type: frame.Data, StreamID: 1, Payload: make([]byte, max+1)}); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("want ErrTooLarge, got %v", err)
+	}
+}
+
+func TestConcurrentSenders(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, _ := e.dial(t, e.clientCfg(), nil)
+	srvSess, _ := e.srv.Accept(ctx)
+
+	const senders, each = 8, 50
+	var wg sync.WaitGroup
+	for g := 0; g < senders; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				_ = cli.Send(ctx, data(uint32(g+1), "p"))
+				time.Sleep(100 * time.Microsecond) // stay under socket buffers
+			}
+		}(g)
+	}
+	var got atomic.Int64
+	go func() {
+		for {
+			if _, err := srvSess.Recv(ctx); err != nil {
+				return
+			}
+			got.Add(1)
+		}
+	}()
+	wg.Wait()
+	waitFor(t, func() bool { return got.Load() == senders*each })
+}
+
+func TestStreamLinkHandshake(t *testing.T) {
+	// Dial must also work over a reliable stream; here the "server" side is
+	// driven by hand through the same handshake code path.
+	srvKey, _ := crypto.GenerateKeyPair(nil)
+	cliKey, _ := crypto.GenerateKeyPair(nil)
+	a, b := netPipe()
+	srvLink := transport.NewStreamLink(b)
+	go func() {
+		pkt, err := srvLink.ReadPacket(context.Background())
+		if err != nil || packetType(pkt) != typeInit {
+			return
+		}
+		hs, _ := crypto.NewHandshake(crypto.Config{Prologue: prologue, Static: srvKey})
+		payload, _, _, err := hs.ReadMessage(nil, pkt[initHeaderSize:])
+		if err != nil {
+			return
+		}
+		hdr := []byte{typeResp, 0, 0, 0}
+		hdr = append(hdr, payload[8:12]...)
+		msg, _, _, _ := hs.WriteMessage(hdr, []byte{0, 0, 0, 7})
+		_ = srvLink.WritePacket(context.Background(), msg)
+	}()
+	s, err := Dial(ctxT(t), transport.NewStreamLink(a), ClientConfig{
+		Static: cliKey, ServerStatic: srvKey.Public[:], HandshakeTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.remoteIndex != 7 || !s.Props().Reliable {
+		t.Fatalf("remote index %d, props %+v", s.remoteIndex, s.Props())
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not reached")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func netPipe() (net.Conn, net.Conn) { return net.Pipe() }
