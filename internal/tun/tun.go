@@ -33,6 +33,10 @@ type Device interface {
 	Name() string
 	MTU() int
 	Read(p []byte) (int, error)
+	// ReadBatch blocks for the first packet, then takes every packet that
+	// is already queued, up to len(bufs) — without waiting for more. It
+	// returns how many it read; sizes[i] is the length of bufs[i].
+	ReadBatch(bufs [][]byte, sizes []int) (int, error)
 	Write(p []byte) (int, error)
 	Close() error
 }

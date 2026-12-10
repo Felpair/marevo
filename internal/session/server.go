@@ -86,11 +86,16 @@ func NewServer(conn transport.PacketConn, cfg ServerConfig) (*Server, error) {
 	}, nil
 }
 
-// Serve reads packets until ctx is done or the server is closed.
+// Serve reads packets until ctx is done or the server is closed. ctx is
+// watched once, by closing the server, rather than per packet: watching it
+// on every read costs a timer registration and two deadline updates per
+// datagram, which showed up in profiles at a few hundred Mbit/s.
 func (s *Server) Serve(ctx context.Context) error {
-	buf := make([]byte, transport.MaxPacketSize)
+	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
+	defer stop()
+	var touched []*Session
 	for {
-		n, from, err := s.conn.ReadFrom(ctx, buf)
+		dgs, err := s.conn.ReadBatch(context.Background())
 		if err != nil {
 			select {
 			case <-s.done:
@@ -99,21 +104,42 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 			return err
 		}
-		pkt := buf[:n]
-		switch packetType(pkt) {
-		case typeInit:
-			s.handleInit(ctx, pkt, from)
-		case typeData:
-			if len(pkt) < dataHeaderSize {
-				continue
-			}
-			s.mu.Lock()
-			sess := s.byIndex[binary.BigEndian.Uint32(pkt[4:8])]
-			s.mu.Unlock()
-			if sess != nil {
-				sess.handleData(pkt, from)
+		// Packets of one batch usually belong to one session: remember the
+		// last lookup instead of taking the lock for every packet.
+		var lastIdx uint32
+		var last *Session
+		for _, d := range dgs {
+			pkt := d.Data
+			switch packetType(pkt) {
+			case typeInit:
+				s.handleInit(ctx, pkt, d.Addr)
+				last = nil // the index table may have changed
+			case typeData:
+				if len(pkt) < dataHeaderSize {
+					continue
+				}
+				idx := binary.BigEndian.Uint32(pkt[4:8])
+				if last == nil || idx != lastIdx {
+					s.mu.Lock()
+					last, lastIdx = s.byIndex[idx], idx
+					s.mu.Unlock()
+				}
+				if last == nil {
+					continue
+				}
+				last.handleData(pkt, d.Addr)
+				if !last.touched {
+					last.touched = true
+					touched = append(touched, last)
+				}
 			}
 		}
+		for _, t := range touched {
+			t.touched = false
+			t.flush()
+		}
+		clear(touched)
+		touched = touched[:0]
 	}
 }
 

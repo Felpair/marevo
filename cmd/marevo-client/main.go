@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Felpair/marevo/internal/debugsrv"
 	"github.com/Felpair/marevo/internal/frame"
 	"github.com/Felpair/marevo/internal/keys"
 	"github.com/Felpair/marevo/internal/killswitch"
@@ -35,6 +36,10 @@ func main() {
 	allowLAN := flag.Bool("allow-lan", true, "with -killswitch: keep the directly connected local networks reachable")
 	cleanup := flag.Bool("cleanup", false, "remove a kill switch left by a crashed client and exit")
 	dns := flag.String("dns", "", "comma-separated DNS servers to use through the tunnel (needs systemd-resolved)")
+	batch := flag.Int("batch", transport.DefaultBatch, "packets per system call on TUN and UDP; 1 disables batching")
+	gso := flag.Bool("udp-gso", true, "UDP segmentation offload on send (needs -batch > 1)")
+	gro := flag.Bool("udp-gro", true, "UDP receive coalescing (needs -batch > 1)")
+	pprofAddr := flag.String("pprof", "", "serve Go profiles on this address, e.g. 127.0.0.1:6060 (off by default)")
 	debug := flag.Bool("debug", false, "verbose logging")
 	flag.Parse()
 
@@ -43,6 +48,10 @@ func main() {
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	if err := debugsrv.Start(log, *pprofAddr); err != nil {
+		log.Error("fatal", "err", fmt.Errorf("-pprof: %w", err))
+		os.Exit(1)
+	}
 
 	if *cleanup {
 		if err := killswitch.Remove(); err != nil {
@@ -56,7 +65,12 @@ func main() {
 		log.Error("fatal", "err", "-route must be all or subnet")
 		os.Exit(2)
 	}
+	if *batch < 1 || *batch > 256 {
+		log.Error("fatal", "err", "-batch must be between 1 and 256")
+		os.Exit(2)
+	}
 	opts := options{
+		udp:        transport.UDPOptions{Batch: *batch, GSO: *gso, GRO: *gro},
 		fullTunnel: *routeMode == "all",
 		killSwitch: *ks && *routeMode == "all",
 		allowLAN:   *allowLAN,
@@ -69,6 +83,7 @@ func main() {
 }
 
 type options struct {
+	udp        transport.UDPOptions
 	fullTunnel bool
 	killSwitch bool
 	allowLAN   bool
@@ -149,14 +164,21 @@ func run(log *slog.Logger, server, serverKeyB64, keyPath, tunName, addrStr strin
 		"pubkey", keys.Encode(key.Public))
 
 	var cur atomic.Pointer[session.Session]
-	go tunToSession(ctx, log, dev, &cur)
+	go tunToSession(ctx, log, dev, &cur, opts.udp.Batch)
 
 	cfg := session.ClientConfig{Static: key, ServerStatic: serverKey[:]}
 	backoff := time.Second
+	loggedUDP := false
 	for ctx.Err() == nil {
-		link, err := transport.DialUDP(server, transport.DatagramLinkConfig{})
+		link, err := transport.DialUDP(server, transport.DatagramLinkConfig{UDP: &opts.udp})
 		if err != nil {
 			return err
+		}
+		if !loggedUDP {
+			if o, ok := udpOptionsOf(link); ok {
+				log.Info("udp", "options", o.String())
+			}
+			loggedUDP = true
 		}
 		start := time.Now()
 		s, err := session.Dial(ctx, link, cfg)
@@ -185,20 +207,32 @@ func run(log *slog.Logger, server, serverKeyB64, keyPath, tunName, addrStr strin
 	return nil
 }
 
-// tunToSession sends every packet from the TUN interface through the
-// current session; while disconnected, packets are dropped.
-func tunToSession(ctx context.Context, log *slog.Logger, dev tun.Device, cur *atomic.Pointer[session.Session]) {
-	buf := make([]byte, dev.MTU()+64)
+// tunToSession sends packets from the TUN interface through the current
+// session, a batch at a time: everything already queued in the TUN goes
+// out together. While disconnected, packets are dropped.
+func tunToSession(ctx context.Context, log *slog.Logger, dev tun.Device, cur *atomic.Pointer[session.Session], batch int) {
+	bufs := make([][]byte, batch)
+	for i := range bufs {
+		bufs[i] = make([]byte, dev.MTU()+64)
+	}
+	sizes := make([]int, batch)
+	frames := make([]frame.Frame, 0, batch)
 	for {
-		n, err := dev.Read(buf)
+		n, err := dev.ReadBatch(bufs, sizes)
 		if err != nil {
 			return
 		}
 		s := cur.Load()
-		if s == nil || n < 20 {
+		if s == nil {
 			continue
 		}
-		if err := s.Send(ctx, frame.Frame{Type: frame.IPPacket, Payload: buf[:n]}); err != nil {
+		frames = frames[:0]
+		for i := 0; i < n; i++ {
+			if sizes[i] >= 20 {
+				frames = append(frames, frame.Frame{Type: frame.IPPacket, Payload: bufs[i][:sizes[i]]})
+			}
+		}
+		if err := s.SendBatch(ctx, frames); err != nil {
 			log.Debug("send", "err", err)
 		}
 	}
@@ -206,17 +240,27 @@ func tunToSession(ctx context.Context, log *slog.Logger, dev tun.Device, cur *at
 
 func sessionToTun(ctx context.Context, log *slog.Logger, s *session.Session, dev tun.Device) error {
 	for {
-		f, err := s.Recv(ctx)
+		fs, err := s.RecvBatch(ctx)
 		if err != nil {
 			return err
 		}
-		if f.Type != frame.IPPacket {
-			continue
-		}
-		if _, err := dev.Write(f.Payload); err != nil {
-			log.Debug("tun write", "err", err)
+		for _, f := range fs {
+			if f.Type != frame.IPPacket {
+				continue
+			}
+			if _, err := dev.Write(f.Payload); err != nil {
+				log.Debug("tun write", "err", err)
+			}
 		}
 	}
+}
+
+// udpOptionsOf reports the UDP features the link's socket ended up with.
+func udpOptionsOf(l *transport.DatagramLink) (transport.UDPOptions, bool) {
+	if c, ok := l.Conn().(*transport.UDPConn); ok {
+		return c.Options(), true
+	}
+	return transport.UDPOptions{}, false
 }
 
 func sleep(ctx context.Context, d time.Duration) {

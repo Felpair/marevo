@@ -25,6 +25,10 @@ type DatagramLink struct {
 	owned  bool
 	buf    []byte
 	closed atomic.Bool
+
+	wmu  sync.Mutex
+	wdgs []Datagram // scratch for WritePackets
+	rpkt [][]byte   // scratch for ReadPackets
 }
 
 // DatagramLinkConfig configures NewDatagramLink.
@@ -33,6 +37,9 @@ type DatagramLinkConfig struct {
 	MTU int
 	// Owned: Close also closes the PacketConn, and ReadPacket is allowed.
 	Owned bool
+	// UDP options for the socket DialUDP opens; zero value means
+	// DefaultUDPOptions. Ignored by NewDatagramLink.
+	UDP *UDPOptions
 }
 
 func NewDatagramLink(conn PacketConn, remote netip.AddrPort, cfg DatagramLinkConfig) (*DatagramLink, error) {
@@ -60,7 +67,11 @@ func DialUDP(server string, cfg DatagramLinkConfig) (*DatagramLink, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := ListenUDP(":0")
+	opts := DefaultUDPOptions()
+	if cfg.UDP != nil {
+		opts = *cfg.UDP
+	}
+	conn, err := ListenUDPWith(":0", opts)
 	if err != nil {
 		return nil, err
 	}
@@ -74,6 +85,9 @@ func DialUDP(server string, cfg DatagramLinkConfig) (*DatagramLink, error) {
 }
 
 func (l *DatagramLink) Props() LinkProps { return LinkProps{MTU: l.mtu} }
+
+// Conn is the underlying socket.
+func (l *DatagramLink) Conn() PacketConn { return l.conn }
 
 // Remote is the current peer address.
 func (l *DatagramLink) Remote() netip.AddrPort { return *l.remote.Load() }
@@ -90,6 +104,54 @@ func (l *DatagramLink) WritePacket(ctx context.Context, p []byte) error {
 		return ErrPacketTooLarge
 	}
 	return l.conn.WriteTo(ctx, p, l.Remote())
+}
+
+// WritePackets sends all packets to the remote in one batch.
+func (l *DatagramLink) WritePackets(ctx context.Context, ps [][]byte) error {
+	if l.closed.Load() {
+		return ErrClosed
+	}
+	if len(ps) == 0 {
+		return nil
+	}
+	remote := l.Remote()
+	l.wmu.Lock()
+	defer l.wmu.Unlock()
+	l.wdgs = l.wdgs[:0]
+	for _, p := range ps {
+		if len(p) > l.mtu {
+			return ErrPacketTooLarge
+		}
+		l.wdgs = append(l.wdgs, Datagram{Data: p, Addr: remote})
+	}
+	return l.conn.WriteBatch(ctx, l.wdgs)
+}
+
+// ReadPackets returns the datagrams of the next batch that come from the
+// current remote; it blocks until there is at least one.
+func (l *DatagramLink) ReadPackets(ctx context.Context) ([][]byte, error) {
+	if !l.owned {
+		return nil, errors.New("transport: ReadPackets on a non-owning link")
+	}
+	for {
+		if l.closed.Load() {
+			return nil, ErrClosed
+		}
+		dgs, err := l.conn.ReadBatch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		remote := l.Remote()
+		l.rpkt = l.rpkt[:0]
+		for _, d := range dgs {
+			if d.Addr == remote {
+				l.rpkt = append(l.rpkt, d.Data)
+			}
+		}
+		if len(l.rpkt) > 0 {
+			return l.rpkt, nil
+		}
+	}
 }
 
 // ReadPacket returns the next datagram from the current remote address.
@@ -129,6 +191,7 @@ type StreamLink struct {
 	wmu    sync.Mutex
 	wbuf   []byte
 	closed atomic.Bool
+	rone   [1][]byte
 }
 
 const streamHeader = 2
@@ -172,6 +235,51 @@ func (l *StreamLink) WritePacket(ctx context.Context, p []byte) error {
 	}
 	_, err := l.rwc.Write(l.wbuf)
 	return l.ctxErr(ctx, err)
+}
+
+// WritePackets writes all packets with a single Write.
+func (l *StreamLink) WritePackets(ctx context.Context, ps [][]byte) error {
+	for _, p := range ps {
+		switch {
+		case len(p) == 0:
+			return ErrEmptyPacket
+		case len(p) > MaxPacketSize:
+			return ErrPacketTooLarge
+		}
+	}
+	if len(ps) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.wmu.Lock()
+	defer l.wmu.Unlock()
+	if l.closed.Load() {
+		return ErrClosed
+	}
+	l.wbuf = l.wbuf[:0]
+	for _, p := range ps {
+		l.wbuf = binary.BigEndian.AppendUint16(l.wbuf, uint16(len(p)))
+		l.wbuf = append(l.wbuf, p...)
+	}
+	if d, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		defer unblockOnDone(ctx, d.SetWriteDeadline)()
+	}
+	_, err := l.rwc.Write(l.wbuf)
+	return l.ctxErr(ctx, err)
+}
+
+// ReadPackets returns one packet: a stream has no cheap way to know that
+// more are ready without risking a block, and the buffered reader already
+// saves the system calls.
+func (l *StreamLink) ReadPackets(ctx context.Context) ([][]byte, error) {
+	p, err := l.ReadPacket(ctx)
+	if err != nil {
+		return nil, err
+	}
+	l.rone[0] = p
+	return l.rone[:], nil
 }
 
 // ReadPacket reads the next length-prefixed packet. A stream that ends in

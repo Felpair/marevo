@@ -99,6 +99,29 @@ func TestDevice(t *testing.T) {
 		t.Fatal("packet did not reach the device")
 	}
 
+	// ReadBatch: several datagrams sent at once come out in one call
+	// (or a few, if the kernel hands them over while we read).
+	for i := 0; i < 5; i++ {
+		sendUDP(t, "10.199.0.2:9999")
+	}
+	bufs := make([][]byte, 8)
+	for i := range bufs {
+		bufs[i] = make([]byte, 2000)
+	}
+	sizes := make([]int, 8)
+	got := 0
+	for got < 5 {
+		n, err := d.ReadBatch(bufs, sizes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < n; i++ {
+			if dst, ok := Dst(bufs[i][:sizes[i]]); ok && dst.String() == "10.199.0.2" {
+				got++
+			}
+		}
+	}
+
 	// Close must unblock a pending Read.
 	readErr := make(chan error, 1)
 	go func() {

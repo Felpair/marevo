@@ -49,9 +49,15 @@ type LinkProps struct {
 type Link interface {
 	// WritePacket sends one packet. The slice may be reused after return.
 	WritePacket(ctx context.Context, p []byte) error
+	// WritePackets sends several packets with as few system calls as the
+	// carrier allows (sendmmsg, UDP GSO, one Write on a stream).
+	WritePackets(ctx context.Context, ps [][]byte) error
 	// ReadPacket returns the next packet. The returned slice is valid only
-	// until the next ReadPacket call.
+	// until the next ReadPacket or ReadPackets call.
 	ReadPacket(ctx context.Context) ([]byte, error)
+	// ReadPackets blocks for at least one packet and returns all that are
+	// ready. The slices are valid until the next read call.
+	ReadPackets(ctx context.Context) ([][]byte, error)
 	Props() LinkProps
 	io.Closer
 }
@@ -62,6 +68,10 @@ type Link interface {
 type PacketConn interface {
 	ReadFrom(ctx context.Context, buf []byte) (n int, from netip.AddrPort, err error)
 	WriteTo(ctx context.Context, p []byte, to netip.AddrPort) error
+	// ReadBatch and WriteBatch move many datagrams per system call; see
+	// UDPConn for the slice lifetime rules.
+	ReadBatch(ctx context.Context) ([]Datagram, error)
+	WriteBatch(ctx context.Context, dgs []Datagram) error
 	LocalAddr() netip.AddrPort
 	io.Closer
 }

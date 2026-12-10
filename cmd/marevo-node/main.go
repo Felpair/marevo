@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/Felpair/marevo/internal/debugsrv"
 	"github.com/Felpair/marevo/internal/egress"
 	"github.com/Felpair/marevo/internal/frame"
 	"github.com/Felpair/marevo/internal/keys"
@@ -35,6 +36,10 @@ func main() {
 	wan := flag.String("wan", "", "interface towards the internet (default: that of the default route)")
 	block := flag.String("block-tcp", "25", "comma-separated TCP ports clients may not reach")
 	c2c := flag.Bool("client-to-client", false, "allow clients to reach each other")
+	batch := flag.Int("batch", transport.DefaultBatch, "packets per system call on TUN and UDP; 1 disables batching")
+	gso := flag.Bool("udp-gso", true, "UDP segmentation offload on send (needs -batch > 1)")
+	gro := flag.Bool("udp-gro", true, "UDP receive coalescing (needs -batch > 1)")
+	pprofAddr := flag.String("pprof", "", "serve Go profiles on this address, e.g. 127.0.0.1:6060 (off by default)")
 	debug := flag.Bool("debug", false, "verbose logging")
 	flag.Parse()
 
@@ -43,6 +48,10 @@ func main() {
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	if err := debugsrv.Start(log, *pprofAddr); err != nil {
+		log.Error("fatal", "err", fmt.Errorf("-pprof: %w", err))
+		os.Exit(1)
+	}
 
 	ports, err := parsePorts(*block)
 	if err != nil {
@@ -53,7 +62,12 @@ func main() {
 	if *exit {
 		ex = &egress.Config{WAN: *wan, BlockTCPPorts: ports, ClientToClient: *c2c}
 	}
-	if err := run(log, *listen, *keyPath, *peersPath, *tunName, *addr, *mtu, ex); err != nil {
+	if *batch < 1 || *batch > 256 {
+		log.Error("fatal", "err", "-batch must be between 1 and 256")
+		os.Exit(2)
+	}
+	udp := transport.UDPOptions{Batch: *batch, GSO: *gso, GRO: *gro}
+	if err := run(log, *listen, *keyPath, *peersPath, *tunName, *addr, *mtu, ex, udp); err != nil {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
 	}
@@ -74,7 +88,7 @@ func parsePorts(s string) ([]uint16, error) {
 	return out, nil
 }
 
-func run(log *slog.Logger, listen, keyPath, peersPath, tunName, addrStr string, mtu int, ex *egress.Config) error {
+func run(log *slog.Logger, listen, keyPath, peersPath, tunName, addrStr string, mtu int, ex *egress.Config, udp transport.UDPOptions) error {
 	subnet, err := netip.ParsePrefix(addrStr)
 	if err != nil {
 		return fmt.Errorf("-addr: %w", err)
@@ -118,7 +132,7 @@ func run(log *slog.Logger, listen, keyPath, peersPath, tunName, addrStr string, 
 		log.Info("egress enabled", "wan", e.WAN(), "blocked_tcp", ex.BlockTCPPorts, "client_to_client", ex.ClientToClient)
 	}
 
-	conn, err := transport.ListenUDP(listen)
+	conn, err := transport.ListenUDPWith(listen, udp)
 	if err != nil {
 		return err
 	}
@@ -134,13 +148,15 @@ func run(log *slog.Logger, listen, keyPath, peersPath, tunName, addrStr string, 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	rcv, snd := conn.Buffers()
 	log.Info("node started", "listen", conn.LocalAddr(), "tun", dev.Name(), "addr", subnet,
-		"mtu", mtu, "pubkey", keys.Encode(key.Public), "peers", len(peers))
+		"mtu", mtu, "pubkey", keys.Encode(key.Public), "peers", len(peers),
+		"udp_rcvbuf", rcv, "udp_sndbuf", snd, "udp", conn.Options().String())
 
 	r := &router{routes: map[netip.Addr]*session.Session{}}
 	errc := make(chan error, 2)
 	go func() { errc <- srv.Serve(ctx) }()
-	go func() { errc <- r.tunToSessions(ctx, log, dev) }()
+	go func() { errc <- r.tunToSessions(ctx, log, dev, udp.Batch) }()
 	go r.acceptLoop(ctx, log, srv, peers, dev)
 
 	select {
@@ -206,49 +222,76 @@ func (r *router) acceptLoop(ctx context.Context, log *slog.Logger, srv *session.
 func (r *router) sessionToTun(ctx context.Context, log *slog.Logger, s *session.Session, p peer, dev tun.Device) {
 	defer r.removeIf(p.ip, s)
 	for {
-		f, err := s.Recv(ctx)
+		fs, err := s.RecvBatch(ctx)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
-				log.Info("client disconnected", "peer", p.name, "reason", err)
+				log.Info("client disconnected", "peer", p.name, "reason", err,
+					"dropped_frames", s.DroppedFrames())
 			}
 			return
 		}
-		if f.Type != frame.IPPacket {
-			continue
-		}
-		if src, ok := tun.Src(f.Payload); !ok || src != p.ip {
-			log.Debug("dropped spoofed packet", "peer", p.name, "src", src)
-			continue
-		}
-		if _, err := dev.Write(f.Payload); err != nil {
-			log.Debug("tun write", "err", err)
+		for _, f := range fs {
+			if f.Type != frame.IPPacket {
+				continue
+			}
+			if src, ok := tun.Src(f.Payload); !ok || src != p.ip {
+				log.Debug("dropped spoofed packet", "peer", p.name, "src", src)
+				continue
+			}
+			if _, err := dev.Write(f.Payload); err != nil {
+				log.Debug("tun write", "err", err)
+			}
 		}
 	}
 }
 
-// tunToSessions routes packets from the TUN interface to the client that
-// owns the destination address.
-func (r *router) tunToSessions(ctx context.Context, log *slog.Logger, dev tun.Device) error {
-	buf := make([]byte, dev.MTU()+64)
+// tunToSessions routes packets from the TUN interface to the clients that
+// own their destination addresses. Packets read in one batch are grouped
+// per client and sent with one SendBatch each.
+func (r *router) tunToSessions(ctx context.Context, log *slog.Logger, dev tun.Device, batch int) error {
+	bufs := make([][]byte, batch)
+	for i := range bufs {
+		bufs[i] = make([]byte, dev.MTU()+64)
+	}
+	sizes := make([]int, batch)
+	groups := map[*session.Session][]frame.Frame{}
+	var order []*session.Session
 	for {
-		n, err := dev.Read(buf)
+		n, err := dev.ReadBatch(bufs, sizes)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			return fmt.Errorf("tun read: %w", err)
 		}
-		pkt := buf[:n]
-		dst, ok := tun.Dst(pkt)
-		if !ok {
-			continue
+		for i := 0; i < n; i++ {
+			pkt := bufs[i][:sizes[i]]
+			dst, ok := tun.Dst(pkt)
+			if !ok || len(pkt) < 20 {
+				continue
+			}
+			s := r.get(dst)
+			if s == nil {
+				continue // no client with this address (yet)
+			}
+			if _, seen := groups[s]; !seen {
+				order = append(order, s)
+			}
+			groups[s] = append(groups[s], frame.Frame{Type: frame.IPPacket, Payload: pkt})
 		}
-		s := r.get(dst)
-		if s == nil || len(pkt) < 20 {
-			continue // no client with this address (yet)
+		for _, s := range order {
+			if err := s.SendBatch(ctx, groups[s]); err != nil {
+				log.Debug("send to client", "err", err)
+			}
+			groups[s] = groups[s][:0]
 		}
-		if err := s.Send(ctx, frame.Frame{Type: frame.IPPacket, Payload: pkt}); err != nil {
-			log.Debug("send to client", "ip", dst, "err", err)
+		// Forget sessions that got nothing this round so the map does not
+		// keep closed sessions alive.
+		for s, fs := range groups {
+			if len(fs) == 0 {
+				delete(groups, s)
+			}
 		}
+		order = order[:0]
 	}
 }

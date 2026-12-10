@@ -86,6 +86,25 @@ func (l *recLink) WritePacket(ctx context.Context, p []byte) error {
 	return l.Link.WritePacket(ctx, p)
 }
 
+func (l *recLink) WritePackets(ctx context.Context, ps [][]byte) error {
+	var keep [][]byte
+	for _, p := range ps {
+		l.mu.Lock()
+		i := l.n
+		l.n++
+		l.written = append(l.written, append([]byte(nil), p...))
+		drop := l.drop != nil && l.drop(i, p)
+		l.mu.Unlock()
+		if !drop {
+			keep = append(keep, p)
+		}
+	}
+	if len(keep) == 0 {
+		return nil
+	}
+	return l.Link.WritePackets(ctx, keep)
+}
+
 func (l *recLink) packets(typ byte) [][]byte {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -496,6 +515,76 @@ func TestConcurrentSenders(t *testing.T) {
 	}()
 	wg.Wait()
 	waitFor(t, func() bool { return got.Load() == senders*each })
+}
+
+func TestSendBatch(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, _ := e.dial(t, e.clientCfg(), nil)
+	srvSess, _ := e.srv.Accept(ctx)
+
+	const n = 300
+	frames := make([]frame.Frame, 0, n)
+	for i := 0; i < n; i++ {
+		frames = append(frames, data(uint32(i%7+1), fmt.Sprintf("batch-%04d", i)))
+	}
+	// Send in chunks of 50, as the TUN reader would.
+	for i := 0; i < n; i += 50 {
+		if err := cli.SendBatch(ctx, frames[i:i+50]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []frame.Frame
+	for len(got) < n {
+		b, err := srvSess.RecvBatch(ctx)
+		if err != nil {
+			t.Fatalf("after %d frames: %v", len(got), err)
+		}
+		got = append(got, b...)
+	}
+	for i := range frames {
+		if string(got[i].Payload) != string(frames[i].Payload) || got[i].StreamID != frames[i].StreamID {
+			t.Fatalf("frame %d: got %q, want %q", i, got[i].Payload, frames[i].Payload)
+		}
+	}
+	if d := srvSess.DroppedFrames(); d != 0 {
+		t.Fatalf("%d frames dropped", d)
+	}
+
+	// Server → client direction too, and Recv mixed with RecvBatch.
+	if err := srvSess.SendBatch(ctx, frames[:10]); err != nil {
+		t.Fatal(err)
+	}
+	f, err := cli.Recv(ctx)
+	if err != nil || string(f.Payload) != "batch-0000" {
+		t.Fatalf("first frame: %q %v", f.Payload, err)
+	}
+	rest := 9
+	for rest > 0 {
+		b, err := cli.RecvBatch(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rest -= len(b)
+	}
+}
+
+func TestSendBatchTooLarge(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, _ := e.dial(t, e.clientCfg(), nil)
+	srvSess, _ := e.srv.Accept(ctx)
+	big := frame.Frame{Type: frame.Data, StreamID: 1, Payload: make([]byte, cli.MaxFramesSize())}
+	err := cli.SendBatch(ctx, []frame.Frame{data(1, "a"), big, data(1, "b")})
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("want ErrTooLarge, got %v", err)
+	}
+	for _, want := range []string{"a", "b"} {
+		f, err := srvSess.Recv(ctx)
+		if err != nil || string(f.Payload) != want {
+			t.Fatalf("want %q, got %q %v", want, f.Payload, err)
+		}
+	}
 }
 
 func TestStreamLinkHandshake(t *testing.T) {

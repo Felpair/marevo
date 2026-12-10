@@ -149,14 +149,17 @@ func awaitResponse(ctx context.Context, link transport.Link, hs *crypto.Handshak
 
 func (s *Session) clientReadLoop() {
 	for {
-		pkt, err := s.link.ReadPacket(context.Background())
+		pkts, err := s.link.ReadPackets(context.Background())
 		if err != nil {
 			s.closeLocal(err)
 			return
 		}
-		if packetType(pkt) == typeData && len(pkt) >= dataHeaderSize &&
-			binary.BigEndian.Uint32(pkt[4:8]) == s.localIndex {
-			s.handleData(pkt, netipZero)
+		for _, pkt := range pkts {
+			if packetType(pkt) == typeData && len(pkt) >= dataHeaderSize &&
+				binary.BigEndian.Uint32(pkt[4:8]) == s.localIndex {
+				s.handleData(pkt, netipZero)
+			}
 		}
+		s.flush()
 	}
 }

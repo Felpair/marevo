@@ -3,9 +3,11 @@
 package tun
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -14,6 +16,7 @@ const cloneDevice = "/dev/net/tun"
 
 type device struct {
 	f    *os.File
+	raw  syscall.RawConn
 	name string
 	mtu  int
 }
@@ -54,7 +57,13 @@ func Open(cfg Config) (Device, error) {
 		unix.Close(fd)
 		return nil, err
 	}
-	d := &device{f: os.NewFile(uintptr(fd), cloneDevice), name: name, mtu: cfg.MTU}
+	f := os.NewFile(uintptr(fd), cloneDevice)
+	raw, err := f.SyscallConn()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	d := &device{f: f, raw: raw, name: name, mtu: cfg.MTU}
 
 	if err := configure(name, cfg); err != nil {
 		d.Close()
@@ -128,6 +137,43 @@ func (d *device) Name() string                { return d.name }
 func (d *device) MTU() int                    { return d.mtu }
 func (d *device) Read(p []byte) (int, error)  { return d.f.Read(p) }
 func (d *device) Write(p []byte) (int, error) { return d.f.Write(p) }
+
+// ReadBatch drains the TUN queue. The fd is non-blocking: read until
+// EAGAIN, and only wait in the runtime poller when nothing was read yet.
+// Without offloads each packet is still one read(2); the gain is that the
+// whole batch then goes out through the tunnel together.
+func (d *device) ReadBatch(bufs [][]byte, sizes []int) (int, error) {
+	if len(bufs) == 0 {
+		return 0, nil
+	}
+	n := 0
+	var rerr error
+	err := d.raw.Read(func(fd uintptr) bool {
+		for n < len(bufs) {
+			k, e := unix.Read(int(fd), bufs[n])
+			switch {
+			case e == nil:
+				sizes[n] = k
+				n++
+			case errors.Is(e, unix.EINTR):
+				continue
+			case errors.Is(e, unix.EAGAIN):
+				return n > 0 // nothing yet: let the poller wait
+			default:
+				rerr = e
+				return true
+			}
+		}
+		return true
+	})
+	if n > 0 {
+		return n, nil // report packets first; an error will repeat next call
+	}
+	if err != nil {
+		return 0, err
+	}
+	return 0, rerr
+}
 
 // Close removes the interface (a TUN without IFF_PERSIST disappears when
 // its last fd is closed).

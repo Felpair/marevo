@@ -91,7 +91,15 @@ func (t Timers) withDefaults() Timers {
 	return t
 }
 
-const defaultQueueSize = 1024
+// defaultQueueSize is how many received frames may wait for Recv. The
+// limit counts frames, not batches: with batching off every batch is one
+// frame, and a batch-count limit would shrink the queue 32-fold (measured:
+// 62 000 frames dropped in 5 s at -batch 1 with a 128-batch limit).
+const defaultQueueSize = 2048
+
+// arenaSize is the allocation unit for received payload copies: one
+// allocation serves many frames instead of one per frame.
+const arenaSize = 64 << 10
 
 // Session is an established encrypted channel. Send is safe for concurrent
 // use; Recv should be called from one goroutine.
@@ -115,8 +123,18 @@ type Session struct {
 	now      func() time.Time
 
 	state    atomic.Int32
-	in       chan frame.Frame
+	in       chan []frame.Frame
+	queued   atomic.Int64 // frames waiting in in
+	queueMax int64
 	dropped  atomic.Uint64
+
+	// Receive path, owned by the reader goroutine: frames decoded since
+	// the last flush and the arena their payloads are copied into.
+	pending []frame.Frame
+	arena   []byte
+	touched bool // already listed for flushing in the current server batch
+
+	leftover []frame.Frame // Recv: rest of the batch being handed out
 	lastRecv atomic.Int64
 	lastSend atomic.Int64
 	lastPing atomic.Int64
@@ -157,8 +175,12 @@ func newSession(p sessionParams) *Session {
 		ownsLink:    p.ownsLink,
 		timers:      p.timers.withDefaults(),
 		now:         p.now,
-		in:          make(chan frame.Frame, p.queue),
-		done:        make(chan struct{}),
+		// Every batch holds at least one frame, so a channel as long as
+		// the frame limit never blocks; the limit itself is enforced by
+		// the queued counter.
+		in:       make(chan []frame.Frame, p.queue),
+		queueMax: int64(p.queue),
+		done:     make(chan struct{}),
 	}
 	now := s.now().UnixNano()
 	s.lastRecv.Store(now)
@@ -240,27 +262,160 @@ func (s *Session) seal(dst, pt []byte) ([]byte, error) {
 	if n >= rejectAfterMessages {
 		return nil, ErrRekeyRequired
 	}
+	return s.sealN(dst, n, pt)
+}
+
+// sealN builds a data packet with an already reserved counter value.
+func (s *Session) sealN(dst []byte, n uint64, pt []byte) ([]byte, error) {
 	var hdr [dataHeaderSize]byte
 	putDataHeader(hdr[:], s.remoteIndex, n)
 	dst = append(dst, hdr[:]...)
 	return s.send.EncryptWithNonce(dst, n, hdr[:], pt)
 }
 
+// SendBatch sends every frame in its own packet, all handed to the link in
+// one call, so a batch read from TUN leaves in one or a few system calls.
+// Counter values for the whole batch are reserved at once. A frame too
+// large for one packet is skipped and reported as ErrTooLarge after the
+// rest are sent.
+func (s *Session) SendBatch(ctx context.Context, frames []frame.Frame) error {
+	if len(frames) == 0 {
+		return nil
+	}
+	if s.State() != StateActive {
+		return s.closedErr()
+	}
+	k := uint64(len(frames))
+	first := s.counter.Add(k) - k
+	if first+k > rejectAfterMessages {
+		return ErrRekeyRequired
+	}
+	maxPT := s.MaxFramesSize()
+	sb := sendBatchPool.Get().(*sendBatch)
+	defer sb.release()
+
+	tooLarge := false
+	for i := range frames {
+		pt, err := frame.Append(sb.pt[:0], &frames[i])
+		sb.pt = pt
+		if err != nil {
+			return err
+		}
+		if len(pt) > maxPT {
+			tooLarge = true
+			continue
+		}
+		start, need := len(sb.arena), len(pt)+DataOverhead
+		if cap(sb.arena)-start < need {
+			// Packets already sealed keep pointing at the old array.
+			sb.arena = make([]byte, 0, max(2*cap(sb.arena), need))
+			start = 0
+		}
+		out, err := s.sealN(sb.arena[start:start], first+uint64(i), pt)
+		if err != nil {
+			return err
+		}
+		sb.arena = sb.arena[:start+len(out)]
+		sb.pkts = append(sb.pkts, out)
+	}
+	if len(sb.pkts) > 0 {
+		if err := s.link.WritePackets(ctx, sb.pkts); err != nil {
+			return err
+		}
+		now := s.now().UnixNano()
+		s.lastSend.Store(now)
+		s.waitingSince.CompareAndSwap(0, now)
+	}
+	if tooLarge {
+		return ErrTooLarge
+	}
+	return nil
+}
+
+type sendBatch struct {
+	pt    []byte
+	arena []byte
+	pkts  [][]byte
+}
+
+var sendBatchPool = sync.Pool{New: func() any {
+	return &sendBatch{
+		pt:    make([]byte, 0, transport.MaxPacketSize),
+		arena: make([]byte, 0, 128<<10),
+	}
+}}
+
+func (b *sendBatch) release() {
+	if cap(b.arena) > 1<<20 {
+		b.arena = make([]byte, 0, 128<<10) // do not keep a rare huge batch
+	}
+	b.arena = b.arena[:0]
+	clear(b.pkts)
+	b.pkts = b.pkts[:0]
+	sendBatchPool.Put(b)
+}
+
 // Recv returns the next incoming frame. PING, PONG, CLOSE and PADDING are
-// handled inside the session and never returned. Payload is a private copy.
+// handled inside the session and never returned. The payload belongs to
+// the caller. Recv and RecvBatch must be called from one goroutine.
 func (s *Session) Recv(ctx context.Context) (frame.Frame, error) {
+	if len(s.leftover) == 0 {
+		b, err := s.RecvBatch(ctx)
+		if err != nil {
+			return frame.Frame{}, err
+		}
+		s.leftover = b
+	}
+	f := s.leftover[0]
+	s.leftover = s.leftover[1:]
+	return f, nil
+}
+
+// RecvBatch returns the frames of the next received batch (at least one).
+// The slice and payloads belong to the caller.
+func (s *Session) RecvBatch(ctx context.Context) ([]frame.Frame, error) {
+	if len(s.leftover) > 0 {
+		b := s.leftover
+		s.leftover = nil
+		return b, nil
+	}
 	select {
-	case f := <-s.in:
-		return f, nil
+	case b := <-s.in:
+		s.queued.Add(-int64(len(b)))
+		return b, nil
 	default:
 	}
 	select {
-	case f := <-s.in:
-		return f, nil
+	case b := <-s.in:
+		s.queued.Add(-int64(len(b)))
+		return b, nil
 	case <-s.done:
-		return frame.Frame{}, s.err
+		return nil, s.err
 	case <-ctx.Done():
-		return frame.Frame{}, ctx.Err()
+		return nil, ctx.Err()
+	}
+}
+
+// flush hands the frames decoded since the last flush to the receiver as
+// one batch. Called by the reader after each batch of packets. If the
+// receiver is too slow the batch is dropped and counted; blocking would
+// stall every other session on the server's single reader.
+func (s *Session) flush() {
+	if len(s.pending) == 0 {
+		return
+	}
+	b := s.pending
+	s.pending = make([]frame.Frame, 0, cap(b))
+	if s.queued.Load()+int64(len(b)) > s.queueMax {
+		s.dropped.Add(uint64(len(b)))
+		return
+	}
+	s.queued.Add(int64(len(b)))
+	select {
+	case s.in <- b:
+	default: // cannot happen while queued <= queueMax; be safe anyway
+		s.queued.Add(-int64(len(b)))
+		s.dropped.Add(uint64(len(b)))
 	}
 }
 
@@ -370,12 +525,15 @@ func (s *Session) handleFrame(f frame.Frame) error {
 		// Not implemented yet: a peer must not send it in this version.
 		return fmt.Errorf("unexpected %s", f.Type)
 	default:
-		f.Payload = append([]byte(nil), f.Payload...)
-		select {
-		case s.in <- f:
-		default:
-			s.dropped.Add(1) // receiver too slow; flow control lives in mux
+		// Copy out of the decrypt buffer into the arena. Earlier frames
+		// keep their part of an old arena when a new one is started.
+		if cap(s.arena)-len(s.arena) < len(f.Payload) {
+			s.arena = make([]byte, 0, max(arenaSize, len(f.Payload)))
 		}
+		start := len(s.arena)
+		s.arena = append(s.arena, f.Payload...)
+		f.Payload = s.arena[start:len(s.arena):len(s.arena)]
+		s.pending = append(s.pending, f)
 	}
 	return nil
 }
