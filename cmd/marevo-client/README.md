@@ -89,6 +89,7 @@ sudo ./marevo-client -server 192.168.252.2:51820 -server-key <ключ узла>
 | `-batch` | `32` | Пакетов за системный вызов на TUN и UDP; `1` — без пакетной обработки |
 | `-udp-gso` | `true` | UDP GSO при отправке (нужен `-batch` > 1) |
 | `-udp-gro` | `true` | UDP GRO при приёме (нужен `-batch` > 1) |
+| `-tun-offload` | `true` | TCP-суперпакеты между ядром и туннелем через TUN (ADR-0002) |
 | `-pprof` | — | Профили Go на этом адресе, например `127.0.0.1:6060` (см. `internal/debugsrv`) |
 | `-debug` | `false` | Подробный лог |
 

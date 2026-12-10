@@ -39,6 +39,7 @@ func main() {
 	batch := flag.Int("batch", transport.DefaultBatch, "packets per system call on TUN and UDP; 1 disables batching")
 	gso := flag.Bool("udp-gso", true, "UDP segmentation offload on send (needs -batch > 1)")
 	gro := flag.Bool("udp-gro", true, "UDP receive coalescing (needs -batch > 1)")
+	tunOffload := flag.Bool("tun-offload", true, "exchange TCP superpackets with the kernel over TUN (TSO/GRO)")
 	pprofAddr := flag.String("pprof", "", "serve Go profiles on this address, e.g. 127.0.0.1:6060 (off by default)")
 	debug := flag.Bool("debug", false, "verbose logging")
 	flag.Parse()
@@ -71,6 +72,7 @@ func main() {
 	}
 	opts := options{
 		udp:        transport.UDPOptions{Batch: *batch, GSO: *gso, GRO: *gro},
+		tunOffload: *tunOffload,
 		fullTunnel: *routeMode == "all",
 		killSwitch: *ks && *routeMode == "all",
 		allowLAN:   *allowLAN,
@@ -84,6 +86,7 @@ func main() {
 
 type options struct {
 	udp        transport.UDPOptions
+	tunOffload bool
 	fullTunnel bool
 	killSwitch bool
 	allowLAN   bool
@@ -114,7 +117,7 @@ func run(log *slog.Logger, server, serverKeyB64, keyPath, tunName, addrStr strin
 		return err
 	}
 
-	dev, err := tun.Open(tun.Config{Name: tunName, MTU: mtu, Addr: subnet})
+	dev, err := tun.Open(tun.Config{Name: tunName, MTU: mtu, Addr: subnet, Offload: opts.tunOffload})
 	if err != nil {
 		return err
 	}
@@ -161,7 +164,7 @@ func run(log *slog.Logger, server, serverKeyB64, keyPath, tunName, addrStr strin
 	defer stop()
 
 	log.Info("client started", "server", server, "tun", dev.Name(), "addr", subnet,
-		"pubkey", keys.Encode(key.Public))
+		"tun_offload", dev.Offload(), "pubkey", keys.Encode(key.Public))
 
 	var cur atomic.Pointer[session.Session]
 	go tunToSession(ctx, log, dev, &cur, opts.udp.Batch)
@@ -239,19 +242,22 @@ func tunToSession(ctx context.Context, log *slog.Logger, dev tun.Device, cur *at
 }
 
 func sessionToTun(ctx context.Context, log *slog.Logger, s *session.Session, dev tun.Device) error {
+	var pkts [][]byte
 	for {
 		fs, err := s.RecvBatch(ctx)
 		if err != nil {
 			return err
 		}
+		pkts = pkts[:0]
 		for _, f := range fs {
-			if f.Type != frame.IPPacket {
-				continue
-			}
-			if _, err := dev.Write(f.Payload); err != nil {
-				log.Debug("tun write", "err", err)
+			if f.Type == frame.IPPacket {
+				pkts = append(pkts, f.Payload)
 			}
 		}
+		if err := dev.WriteBatch(pkts); err != nil {
+			log.Debug("tun write", "err", err)
+		}
+		clear(pkts)
 	}
 }
 

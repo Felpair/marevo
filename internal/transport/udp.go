@@ -260,7 +260,10 @@ func deadlineCause(ctx context.Context, err error) error {
 
 // unblockOnDone makes a blocking socket call return when ctx is done by
 // moving the deadline into the past. The returned func must be called
-// after the blocking call; it also clears the deadline.
+// after the blocking call; it clears the deadline. If the cancellation
+// callback already started, it waits for it to finish first: otherwise the
+// callback could set a past deadline after we cleared it, and the next,
+// unrelated read on the socket would fail at once with a timeout.
 func unblockOnDone(ctx context.Context, setDeadline func(time.Time) error) func() {
 	if ctx.Done() == nil {
 		return func() {} // context.Background: nothing to watch
@@ -268,9 +271,15 @@ func unblockOnDone(ctx context.Context, setDeadline func(time.Time) error) func(
 	if d, ok := ctx.Deadline(); ok {
 		_ = setDeadline(d)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = setDeadline(time.Unix(1, 0)) })
+	fired := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = setDeadline(time.Unix(1, 0))
+		close(fired)
+	})
 	return func() {
-		stop()
+		if !stop() {
+			<-fired
+		}
 		_ = setDeadline(time.Time{})
 	}
 }

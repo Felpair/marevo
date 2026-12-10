@@ -264,6 +264,13 @@ WireGuard (62 против 831 за 10 с).
 | `-batch 32 -udp-gro=false` | ~1,49 | ~1,58 |
 | `-batch 32` (всё включено) | ~1,65–1,77 | ~1,69–1,87 |
 
+### Offload TUN (ADR-0002), стенд из пространств имён
+
+| Режим | up | down |
+| --- | --- | --- |
+| `-tun-offload=false` (пакеты UDP есть) | ~1,52 Гбит/с | ~1,72 Гбит/с |
+| всё включено | ~2,47–2,69 | ~2,37–2,67 |
+
 ### Абляция на VM
 
 `bench.sh` не перезапускает Marevo, поэтому режимы сравниваются так:
@@ -273,5 +280,6 @@ WireGuard (62 против 831 за 10 с).
 ```bash
 # на node и client — одинаковые флаги, например -batch 1
 sudo ~/bin/bench.sh -P "marevo=10.77.0.1" -p clean -r 3 -o results/batch1.csv
-# затем перезапуск с -batch 32 -udp-gso=false -udp-gro=false, -batch 32 -udp-gro=false, без флагов
+# затем перезапуск с -batch 32 -udp-gso=false -udp-gro=false, -batch 32 -udp-gro=false,
+# -tun-offload=false и без флагов
 ```

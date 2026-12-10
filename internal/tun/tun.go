@@ -24,6 +24,9 @@ type Config struct {
 	// Addr is the interface address with its subnet, e.g. 10.77.0.2/24.
 	// The kernel adds the route to the subnet. IPv4 only for now.
 	Addr netip.Prefix
+	// Offload enables IFF_VNET_HDR with checksum offload and TSO: the
+	// kernel exchanges TCP superpackets of up to 64 KB with us.
+	Offload bool
 }
 
 // Device is an open TUN interface. Each Read returns exactly one IP packet
@@ -38,5 +41,10 @@ type Device interface {
 	// returns how many it read; sizes[i] is the length of bufs[i].
 	ReadBatch(bufs [][]byte, sizes []int) (int, error)
 	Write(p []byte) (int, error)
+	// WriteBatch writes several packets; with offload, consecutive TCP
+	// segments of one flow are merged into one write.
+	WriteBatch(pkts [][]byte) error
+	// Offload reports whether TCP superpackets are in use.
+	Offload() bool
 	Close() error
 }

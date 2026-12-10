@@ -39,6 +39,7 @@ func main() {
 	batch := flag.Int("batch", transport.DefaultBatch, "packets per system call on TUN and UDP; 1 disables batching")
 	gso := flag.Bool("udp-gso", true, "UDP segmentation offload on send (needs -batch > 1)")
 	gro := flag.Bool("udp-gro", true, "UDP receive coalescing (needs -batch > 1)")
+	tunOffload := flag.Bool("tun-offload", true, "exchange TCP superpackets with the kernel over TUN (TSO/GRO)")
 	pprofAddr := flag.String("pprof", "", "serve Go profiles on this address, e.g. 127.0.0.1:6060 (off by default)")
 	debug := flag.Bool("debug", false, "verbose logging")
 	flag.Parse()
@@ -67,7 +68,7 @@ func main() {
 		os.Exit(2)
 	}
 	udp := transport.UDPOptions{Batch: *batch, GSO: *gso, GRO: *gro}
-	if err := run(log, *listen, *keyPath, *peersPath, *tunName, *addr, *mtu, ex, udp); err != nil {
+	if err := run(log, *listen, *keyPath, *peersPath, *tunName, *addr, *mtu, ex, udp, *tunOffload); err != nil {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
 	}
@@ -88,7 +89,7 @@ func parsePorts(s string) ([]uint16, error) {
 	return out, nil
 }
 
-func run(log *slog.Logger, listen, keyPath, peersPath, tunName, addrStr string, mtu int, ex *egress.Config, udp transport.UDPOptions) error {
+func run(log *slog.Logger, listen, keyPath, peersPath, tunName, addrStr string, mtu int, ex *egress.Config, udp transport.UDPOptions, tunOffload bool) error {
 	subnet, err := netip.ParsePrefix(addrStr)
 	if err != nil {
 		return fmt.Errorf("-addr: %w", err)
@@ -111,7 +112,7 @@ func run(log *slog.Logger, listen, keyPath, peersPath, tunName, addrStr string, 
 		}
 	}
 
-	dev, err := tun.Open(tun.Config{Name: tunName, MTU: mtu, Addr: subnet})
+	dev, err := tun.Open(tun.Config{Name: tunName, MTU: mtu, Addr: subnet, Offload: tunOffload})
 	if err != nil {
 		return err
 	}
@@ -151,7 +152,7 @@ func run(log *slog.Logger, listen, keyPath, peersPath, tunName, addrStr string, 
 	rcv, snd := conn.Buffers()
 	log.Info("node started", "listen", conn.LocalAddr(), "tun", dev.Name(), "addr", subnet,
 		"mtu", mtu, "pubkey", keys.Encode(key.Public), "peers", len(peers),
-		"udp_rcvbuf", rcv, "udp_sndbuf", snd, "udp", conn.Options().String())
+		"udp_rcvbuf", rcv, "udp_sndbuf", snd, "udp", conn.Options().String(), "tun_offload", dev.Offload())
 
 	r := &router{routes: map[netip.Addr]*session.Session{}}
 	errc := make(chan error, 2)
@@ -221,6 +222,7 @@ func (r *router) acceptLoop(ctx context.Context, log *slog.Logger, srv *session.
 // a client must not be able to spoof another client's address.
 func (r *router) sessionToTun(ctx context.Context, log *slog.Logger, s *session.Session, p peer, dev tun.Device) {
 	defer r.removeIf(p.ip, s)
+	var pkts [][]byte
 	for {
 		fs, err := s.RecvBatch(ctx)
 		if err != nil {
@@ -230,6 +232,7 @@ func (r *router) sessionToTun(ctx context.Context, log *slog.Logger, s *session.
 			}
 			return
 		}
+		pkts = pkts[:0]
 		for _, f := range fs {
 			if f.Type != frame.IPPacket {
 				continue
@@ -238,10 +241,12 @@ func (r *router) sessionToTun(ctx context.Context, log *slog.Logger, s *session.
 				log.Debug("dropped spoofed packet", "peer", p.name, "src", src)
 				continue
 			}
-			if _, err := dev.Write(f.Payload); err != nil {
-				log.Debug("tun write", "err", err)
-			}
+			pkts = append(pkts, f.Payload)
 		}
+		if err := dev.WriteBatch(pkts); err != nil {
+			log.Debug("tun write", "err", err)
+		}
+		clear(pkts)
 	}
 }
 

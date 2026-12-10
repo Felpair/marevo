@@ -83,6 +83,7 @@ sudo ./marevo-node -key node.key -peers peers.txt -addr 10.77.0.1/24 -listen :51
 | `-batch` | `32` | Пакетов за системный вызов на TUN и UDP; `1` — без пакетной обработки |
 | `-udp-gso` | `true` | UDP GSO при отправке (нужен `-batch` > 1) |
 | `-udp-gro` | `true` | UDP GRO при приёме (нужен `-batch` > 1) |
+| `-tun-offload` | `true` | TCP-суперпакеты между ядром и туннелем через TUN (ADR-0002) |
 | `-pprof` | — | Профили Go на этом адресе, например `127.0.0.1:6060` (см. `internal/debugsrv`) |
 | `-debug` | `false` | Подробный лог (отброшенные пакеты и т. п.) |
 
