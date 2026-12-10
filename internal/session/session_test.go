@@ -315,7 +315,7 @@ func TestForgedPacketDoesNotMoveAddress(t *testing.T) {
 }
 
 func TestKeepaliveAndDeadPeer(t *testing.T) {
-	timers := Timers{Keepalive: 50 * time.Millisecond, DeadTimeout: 300 * time.Millisecond}
+	timers := Timers{Keepalive: 50 * time.Millisecond, ProbeTimeout: 200 * time.Millisecond, DeadTimeout: 300 * time.Millisecond}
 	e := newEnv(t, func(c *ServerConfig) { c.Timers = timers })
 	cfg := e.clientCfg()
 	cfg.Timers = timers
@@ -338,6 +338,84 @@ func TestKeepaliveAndDeadPeer(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("dead peer not detected")
+	}
+}
+
+// The server restarts (its sessions are gone) while the client keeps
+// sending: probing must detect it long before DeadTimeout.
+func TestProbingDetectsRestartedPeer(t *testing.T) {
+	timers := Timers{
+		Keepalive:     10 * time.Second, // idle keepalive would be far too slow
+		ProbeAfter:    50 * time.Millisecond,
+		ProbeInterval: 50 * time.Millisecond,
+		ProbeTimeout:  300 * time.Millisecond,
+		DeadTimeout:   time.Minute,
+	}
+	e := newEnv(t, nil)
+	cfg := e.clientCfg()
+	cfg.Timers = timers
+	cli, _ := e.dial(t, cfg, nil)
+	srvSess, _ := e.srv.Accept(ctxT(t))
+
+	// Answered traffic must not trip probing.
+	go func() {
+		for {
+			f, err := srvSess.Recv(context.Background())
+			if err != nil {
+				return
+			}
+			_ = srvSess.Send(context.Background(), f)
+		}
+	}()
+	for i := 0; i < 10; i++ {
+		_ = cli.Send(ctxT(t), data(1, "x"))
+		time.Sleep(50 * time.Millisecond)
+	}
+	if cli.State() != StateActive {
+		t.Fatalf("healthy session closed: %v", cli.Err())
+	}
+
+	// The server forgets the session silently, as after a restart.
+	srvSess.closeLocal(ErrClosed)
+	start := time.Now()
+	_ = cli.Send(ctxT(t), data(1, "lost"))
+	select {
+	case <-cli.Done():
+		if !errors.Is(cli.Err(), ErrTimeout) {
+			t.Fatalf("unexpected reason %v", cli.Err())
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("detected after %v", d)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("silent peer not detected by probing")
+	}
+}
+
+// One-way traffic keeps the session alive: probe PINGs get PONGs.
+func TestOneWayTrafficStaysUp(t *testing.T) {
+	timers := Timers{
+		Keepalive: time.Second, ProbeAfter: 20 * time.Millisecond,
+		ProbeInterval: 20 * time.Millisecond, ProbeTimeout: 200 * time.Millisecond,
+	}
+	e := newEnv(t, func(c *ServerConfig) { c.Timers = timers })
+	cfg := e.clientCfg()
+	cfg.Timers = timers
+	cli, _ := e.dial(t, cfg, nil)
+	srvSess, _ := e.srv.Accept(ctxT(t))
+	go func() {
+		for {
+			if _, err := srvSess.Recv(context.Background()); err != nil {
+				return
+			}
+		}
+	}()
+	for i := 0; i < 40; i++ { // 800ms of upload with no replies
+		_ = cli.Send(ctxT(t), data(1, "upload"))
+		time.Sleep(20 * time.Millisecond)
+	}
+	if cli.State() != StateActive {
+		t.Fatalf("one-way traffic killed the session: %v", cli.Err())
 	}
 }
 

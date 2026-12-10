@@ -57,17 +57,33 @@ func (s State) String() string {
 type PeerKey [crypto.KeySize]byte
 
 // Timers control liveness.
+//
+// Idle: each side sends PING after Keepalive without sending anything.
+// Probing: once something was sent and nothing has come back for
+// ProbeAfter, PINGs go out every ProbeInterval; if the peer stays silent
+// for ProbeTimeout after that first unanswered send, it is declared dead.
+// This catches a restarted or vanished peer in seconds instead of waiting
+// for DeadTimeout, which only bounds total silence.
 type Timers struct {
-	// Keepalive: send PING if nothing was sent for this long. Default 15s.
-	Keepalive time.Duration
-	// DeadTimeout: close the session if nothing was received for this long.
-	// Default 4 × Keepalive.
-	DeadTimeout time.Duration
+	Keepalive     time.Duration // default 15s
+	ProbeAfter    time.Duration // default 1s
+	ProbeInterval time.Duration // default 1s
+	ProbeTimeout  time.Duration // default 10s
+	DeadTimeout   time.Duration // default 4 × Keepalive
 }
 
 func (t Timers) withDefaults() Timers {
 	if t.Keepalive <= 0 {
 		t.Keepalive = 15 * time.Second
+	}
+	if t.ProbeAfter <= 0 {
+		t.ProbeAfter = min(time.Second, t.Keepalive)
+	}
+	if t.ProbeInterval <= 0 {
+		t.ProbeInterval = t.ProbeAfter
+	}
+	if t.ProbeTimeout <= 0 {
+		t.ProbeTimeout = 10 * time.Second
 	}
 	if t.DeadTimeout <= 0 {
 		t.DeadTimeout = 4 * t.Keepalive
@@ -103,7 +119,11 @@ type Session struct {
 	dropped  atomic.Uint64
 	lastRecv atomic.Int64
 	lastSend atomic.Int64
-	rtt      atomic.Int64
+	lastPing atomic.Int64
+	// waitingSince is the time of the first send not followed by any
+	// received packet; 0 when the peer has answered.
+	waitingSince atomic.Int64
+	rtt          atomic.Int64
 
 	done      chan struct{}
 	closeOnce sync.Once
@@ -174,6 +194,12 @@ func (s *Session) MaxFramesSize() int { return s.link.Props().MTU - DataOverhead
 
 // Send encodes frames into one packet, encrypts and sends it.
 func (s *Session) Send(ctx context.Context, frames ...frame.Frame) error {
+	return s.sendFrames(ctx, true, frames...)
+}
+
+// sendFrames: expectReply=false for PONG and CLOSE, which the peer never answers
+// and which therefore must not start probing.
+func (s *Session) sendFrames(ctx context.Context, expectReply bool, frames ...frame.Frame) error {
 	if s.State() != StateActive {
 		return s.closedErr()
 	}
@@ -198,7 +224,11 @@ func (s *Session) Send(ctx context.Context, frames ...frame.Frame) error {
 	if err := s.link.WritePacket(ctx, pkt); err != nil {
 		return err
 	}
-	s.lastSend.Store(s.now().UnixNano())
+	now := s.now().UnixNano()
+	s.lastSend.Store(now)
+	if expectReply {
+		s.waitingSince.CompareAndSwap(0, now)
+	}
 	return nil
 }
 
@@ -246,7 +276,7 @@ func (s *Session) Close() error {
 			defer close(sent)
 			ctx, cancel := context.WithTimeout(context.Background(), closeNotifyTimeout)
 			defer cancel()
-			_ = s.Send(ctx, frame.Frame{Type: frame.Close, Payload: []byte{0, 0, 0, 0}})
+			_ = s.sendFrames(ctx, false, frame.Frame{Type: frame.Close, Payload: []byte{0, 0, 0, 0}})
 		}()
 		select {
 		case <-sent:
@@ -305,6 +335,7 @@ func (s *Session) handleData(pkt []byte, from netip.AddrPort) {
 		return
 	}
 	s.lastRecv.Store(s.now().UnixNano())
+	s.waitingSince.Store(0)
 
 	// Roaming: only an authenticated packet may move the peer address.
 	if from.IsValid() {
@@ -325,7 +356,7 @@ func (s *Session) handleFrame(f frame.Frame) error {
 	case frame.Ping:
 		pong := frame.Frame{Type: frame.Pong, Payload: append([]byte(nil), f.Payload...)}
 		ctx, cancel := context.WithTimeout(context.Background(), s.timers.Keepalive)
-		_ = s.Send(ctx, pong)
+		_ = s.sendFrames(ctx, false, pong)
 		cancel()
 	case frame.Pong:
 		sent := int64(binary.BigEndian.Uint64(f.Payload))
@@ -350,7 +381,7 @@ func (s *Session) handleFrame(f frame.Frame) error {
 }
 
 func (s *Session) keepaliveLoop() {
-	tick := s.timers.Keepalive / 4
+	tick := min(s.timers.Keepalive/4, s.timers.ProbeInterval/2)
 	if tick < 5*time.Millisecond {
 		tick = 5 * time.Millisecond
 	}
@@ -363,19 +394,38 @@ func (s *Session) keepaliveLoop() {
 		case <-t.C:
 		}
 		now := s.now()
-		if now.Sub(time.Unix(0, s.lastRecv.Load())) >= s.timers.DeadTimeout {
+		since := func(ns int64) time.Duration { return now.Sub(time.Unix(0, ns)) }
+
+		if since(s.lastRecv.Load()) >= s.timers.DeadTimeout {
 			s.closeLocal(ErrTimeout)
 			return
 		}
-		if now.Sub(time.Unix(0, s.lastSend.Load())) >= s.timers.Keepalive {
-			var p [8]byte
-			binary.BigEndian.PutUint64(p[:], uint64(now.UnixNano()))
-			// Bounded, so a stuck link cannot stop the dead-peer check.
-			ctx, cancel := context.WithTimeout(context.Background(), s.timers.Keepalive)
-			_ = s.Send(ctx, frame.Frame{Type: frame.Ping, Payload: p[:]})
-			cancel()
+		if w := s.waitingSince.Load(); w != 0 {
+			waited := since(w)
+			if waited >= s.timers.ProbeTimeout {
+				s.closeLocal(ErrTimeout)
+				return
+			}
+			if waited >= s.timers.ProbeAfter && since(s.lastPing.Load()) >= s.timers.ProbeInterval {
+				s.ping(now)
+			}
+			continue
+		}
+		if since(s.lastSend.Load()) >= s.timers.Keepalive {
+			s.ping(now)
 		}
 	}
+}
+
+// ping sends a PING carrying the send time; the PONG gives the RTT.
+// The send is bounded so a stuck link cannot stop the liveness checks.
+func (s *Session) ping(now time.Time) {
+	var p [8]byte
+	binary.BigEndian.PutUint64(p[:], uint64(now.UnixNano()))
+	s.lastPing.Store(now.UnixNano())
+	ctx, cancel := context.WithTimeout(context.Background(), s.timers.Keepalive)
+	_ = s.Send(ctx, frame.Frame{Type: frame.Ping, Payload: p[:]})
+	cancel()
 }
 
 // Buffers for the send path.
