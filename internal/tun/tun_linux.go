@@ -72,6 +72,11 @@ func configure(name string, cfg Config) error {
 	}
 	defer unix.Close(s)
 
+	// The tunnel carries IPv4 only. Without this the kernel gives the
+	// interface a link-local IPv6 address and starts sending router
+	// solicitations into the tunnel. Missing file = IPv6 off: fine.
+	_ = os.WriteFile("/proc/sys/net/ipv6/conf/"+name+"/disable_ipv6", []byte("1\n"), 0o644)
+
 	set := func(req uint, what string, fill func(*unix.Ifreq) error) error {
 		ifr, err := unix.NewIfreq(name)
 		if err != nil {

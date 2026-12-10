@@ -8,6 +8,11 @@
 # mnet, which knows nothing about the tunnel network, so any answer from
 # mnet proves that tunnel + forwarding + NAT work.
 #
+# mnet does know the client's LAN (192.168.100.0/24) and the node forwards
+# it, so a direct path around the tunnel exists: that is what the kill
+# switch must block. Client and node also have IPv6 on their LAN to check
+# that IPv6 cannot leak.
+#
 #   sudo ./testbed/netns-e2e.sh [BIN_DIR]
 #
 # BIN_DIR holds marevo-node, marevo-client, marevo-ctl (default: ./bin).
@@ -58,6 +63,16 @@ link() { # nsA ifA addrA nsB ifB addrB
 link "$NODE_NS" mveth-n 192.168.100.1/24 "$CLI_NS" mveth-c 192.168.100.2/24
 link "$NODE_NS" mveth-w 198.51.100.1/24  "$NET_NS" mveth-i "$INET/24"
 ip -n "$NODE_NS" route add default via "$INET"
+ip -n "$NET_NS" route add 192.168.100.0/24 via 198.51.100.1
+ip netns exec "$NODE_NS" sysctl -qw net.ipv4.ip_forward=1
+HAVE_V6=0
+if [[ -d /proc/sys/net/ipv6 ]]; then
+  HAVE_V6=1
+  ip -n "$NODE_NS" addr add fd00:100::1/64 dev mveth-n nodad
+  ip -n "$CLI_NS" addr add fd00:100::2/64 dev mveth-c nodad
+else
+  echo "kernel without IPv6: IPv6 leak checks skipped"
+fi
 # The client's own default route points at the node's LAN address, like a
 # home router would; without the tunnel it cannot reach mnet at all.
 ip -n "$CLI_NS" route add default via 192.168.100.1
@@ -69,6 +84,13 @@ ip netns exec "$NET_NS" python3 -m http.server 8080 --bind "$INET" --directory "
 WEB_PID=$!
 ip netns exec "$NET_NS" python3 -m http.server 25 --bind "$INET" --directory "$WORK" >/dev/null 2>&1 &
 SMTP_PID=$!
+
+step "without the tunnel the client reaches mnet directly (the leak path)"
+in_cli ping -c 1 -W 2 "$INET" >/dev/null || fail "direct path missing, leak test would prove nothing"
+if (( HAVE_V6 )); then
+  in_cli ping -6 -c 1 -W 2 fd00:100::1 >/dev/null || fail "IPv6 path missing"
+fi
+echo "direct path works"
 
 step "keys"
 NODE_PUB=$("$BIN/marevo-ctl" genkey -out "$WORK/node.key")
@@ -107,6 +129,16 @@ in_cli ip route
 in_cli ip route get "$INET" | grep -q "dev marevo0" || fail "internet not routed into the tunnel"
 in_cli ip route get 192.168.100.1 | grep -q "dev mveth-c" || fail "node address routed into the tunnel"
 
+step "kill switch: LAN allowed, IPv6 blocked"
+in_cli nft list table inet marevo_client >/dev/null || fail "kill switch table missing"
+in_cli ping -c 1 -W 2 192.168.100.1 >/dev/null || fail "LAN blocked despite -allow-lan"
+if (( HAVE_V6 )); then
+  if in_cli ping -6 -c 1 -W 2 fd00:100::1 >/dev/null 2>&1; then fail "IPv6 leaks"; fi
+  echo "LAN ok, IPv6 rejected"
+else
+  echo "LAN ok (IPv6 not available here)"
+fi
+
 step "client -> node through the tunnel"
 wait_ping 10.77.0.1 20 || fail "no tunnel"
 in_cli ping -c 3 -i 0.2 10.77.0.1
@@ -136,12 +168,32 @@ start_node
 wait_ping "$INET" 60 || fail "no reconnect"
 in_cli ping -c 3 -i 0.2 "$INET"
 
-step "client exit removes its route to the node"
+step "client exit removes its route and kill switch"
 kill "$CLI_PID"; wait "$CLI_PID" 2>/dev/null || true
 if in_cli ip route show 192.168.100.1/32 | grep -q .; then
   fail "host route to the node left behind"
 fi
-echo "routes cleaned up"
+in_cli nft list tables | grep -q marevo_client && fail "kill switch left after normal exit"
+echo "routes and kill switch removed"
+
+step "client crash: kill switch stays, nothing leaks"
+BEFORE=$(grep -c 'msg=connected' "$WORK/client.log" || true)
+start_client
+# Pings prove nothing here: without the tunnel the client still reaches
+# mnet and the node directly. Wait for the client's own "connected" line.
+for _ in $(seq 40); do
+  (( $(grep -c 'msg=connected' "$WORK/client.log" || true) > BEFORE )) && break
+  sleep 0.25
+done
+(( $(grep -c 'msg=connected' "$WORK/client.log" || true) > BEFORE )) || fail "client did not come back"
+in_cli nft list table inet marevo_client >/dev/null || fail "kill switch not installed"
+kill -9 "$CLI_PID"; wait "$CLI_PID" 2>/dev/null || true
+in_cli ip route get "$INET" | grep -q marevo0 && fail "tunnel route survived the crash?"
+if in_cli ping -c 1 -W 2 "$INET" >/dev/null 2>&1; then fail "traffic leaks after a crash"; fi
+echo "after crash: direct path exists, but traffic is rejected"
+ip netns exec "$CLI_NS" "$BIN/marevo-client" -cleanup >>"$WORK/client.log" 2>&1 || fail "cleanup failed"
+in_cli ping -c 1 -W 2 "$INET" >/dev/null || fail "still blocked after -cleanup"
+echo "-cleanup restores direct access"
 
 step "logs"
 echo "--- node.log";   cat "$WORK/node.log"

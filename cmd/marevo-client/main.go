@@ -17,6 +17,7 @@ import (
 
 	"github.com/Felpair/marevo/internal/frame"
 	"github.com/Felpair/marevo/internal/keys"
+	"github.com/Felpair/marevo/internal/killswitch"
 	"github.com/Felpair/marevo/internal/session"
 	"github.com/Felpair/marevo/internal/transport"
 	"github.com/Felpair/marevo/internal/tun"
@@ -30,6 +31,9 @@ func main() {
 	addr := flag.String("addr", "10.77.0.2/24", "client tunnel address (as listed in the node's peers file)")
 	mtu := flag.Int("mtu", tun.DefaultMTU, "TUN MTU")
 	routeMode := flag.String("route", "all", "what goes through the tunnel: all (default route) or subnet (only the tunnel network)")
+	ks := flag.Bool("killswitch", true, "with -route all: block all traffic outside the tunnel, kept even if the client crashes")
+	allowLAN := flag.Bool("allow-lan", true, "with -killswitch: keep the directly connected local networks reachable")
+	cleanup := flag.Bool("cleanup", false, "remove a kill switch left by a crashed client and exit")
 	dns := flag.String("dns", "", "comma-separated DNS servers to use through the tunnel (needs systemd-resolved)")
 	debug := flag.Bool("debug", false, "verbose logging")
 	flag.Parse()
@@ -40,11 +44,24 @@ func main() {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
+	if *cleanup {
+		if err := killswitch.Remove(); err != nil {
+			log.Error("cleanup", "err", err)
+			os.Exit(1)
+		}
+		log.Info("kill switch removed")
+		return
+	}
 	if *routeMode != "all" && *routeMode != "subnet" {
 		log.Error("fatal", "err", "-route must be all or subnet")
 		os.Exit(2)
 	}
-	opts := options{fullTunnel: *routeMode == "all", dns: splitList(*dns)}
+	opts := options{
+		fullTunnel: *routeMode == "all",
+		killSwitch: *ks && *routeMode == "all",
+		allowLAN:   *allowLAN,
+		dns:        splitList(*dns),
+	}
 	if err := run(log, *server, *serverKey, *keyPath, *tunName, *addr, *mtu, opts); err != nil {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
@@ -53,6 +70,8 @@ func main() {
 
 type options struct {
 	fullTunnel bool
+	killSwitch bool
+	allowLAN   bool
 	dns        []string
 }
 
@@ -92,6 +111,27 @@ func run(log *slog.Logger, server, serverKeyB64, keyPath, tunName, addrStr strin
 			return err
 		}
 		defer cleanup()
+	}
+	if opts.killSwitch {
+		var lan []netip.Prefix
+		if opts.allowLAN {
+			if lan, err = killswitch.ConnectedNetworks(dev.Name()); err != nil {
+				return err
+			}
+		}
+		k, err := killswitch.Enable(killswitch.Config{Tun: dev.Name(), Server: serverAddr, LAN: lan})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := k.Close(); err != nil {
+				log.Warn("remove kill switch", "err", err)
+			}
+		}()
+		log.Info("kill switch on", "lan", lan)
+	}
+	if opts.fullTunnel && len(opts.dns) == 0 {
+		log.Warn("DNS is resolved outside the tunnel by the local network's resolver; pass -dns to send it through the tunnel")
 	}
 	if len(opts.dns) > 0 {
 		cleanup, err := useDNS(dev.Name(), opts.dns)

@@ -9,16 +9,15 @@
 package egress
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"sort"
 	"strings"
 
+	"github.com/Felpair/marevo/internal/nft"
 	"github.com/Felpair/marevo/internal/route"
 )
 
@@ -62,12 +61,12 @@ func Enable(cfg Config) (*Egress, error) {
 		}
 		cfg.WAN = wan
 	}
-	if _, err := exec.LookPath("nft"); err != nil {
-		return nil, errors.New("egress: nft not found (install nftables)")
+	if err := nft.Available(); err != nil {
+		return nil, fmt.Errorf("egress: %w", err)
 	}
 
-	if err := nft(Ruleset(cfg)); err != nil {
-		return nil, err
+	if err := nft.Apply(Ruleset(cfg)); err != nil {
+		return nil, fmt.Errorf("egress: %w", err)
 	}
 	old, err := os.ReadFile(forwardPath)
 	if err != nil {
@@ -97,10 +96,9 @@ func (e *Egress) Close() error {
 // table so that applying it again replaces the old version atomically.
 func Ruleset(cfg Config) string {
 	var b strings.Builder
-	q := func(s string) string { return `"` + s + `"` }
-	tun, wan, subnet := q(cfg.Tun), q(cfg.WAN), cfg.Subnet.String()
+	tun, wan, subnet := nft.Quote(cfg.Tun), nft.Quote(cfg.WAN), cfg.Subnet.String()
 
-	fmt.Fprintf(&b, "table inet %s\ndelete table inet %s\n", tableName, tableName)
+	b.WriteString(nft.ReplaceHeader("inet", tableName))
 	fmt.Fprintf(&b, "table inet %s {\n", tableName)
 
 	b.WriteString("\tchain forward {\n")
@@ -145,20 +143,7 @@ func portSet(ports []uint16) string {
 	return "{ " + strings.Join(s, ", ") + " }"
 }
 
-func nft(script string) error {
-	cmd := exec.Command("nft", "-f", "-")
-	cmd.Stdin = strings.NewReader(script)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("egress: nft: %v: %s", err, strings.TrimSpace(stderr.String()))
-	}
-	return nil
-}
-
-func deleteTable() error {
-	return nft(fmt.Sprintf("table inet %s\ndelete table inet %s\n", tableName, tableName))
-}
+func deleteTable() error { return nft.DeleteTable("inet", tableName) }
 
 // defaultInterface finds the interface of the default route by asking the
 // kernel how it would reach a public address.

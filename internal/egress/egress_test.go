@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/Felpair/marevo/internal/nft"
 )
 
 func cfg() Config {
@@ -53,10 +55,8 @@ func TestRulesetIsValid(t *testing.T) {
 	}
 	c := cfg()
 	c.Subnet = c.Subnet.Masked()
-	cmd := exec.Command("nft", "-c", "-f", "-")
-	cmd.Stdin = strings.NewReader(Ruleset(c))
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("nft rejects the ruleset: %v\n%s\n%s", err, out, Ruleset(c))
+	if err := nft.Check(Ruleset(c)); err != nil {
+		t.Fatalf("%v\n%s", err, Ruleset(c))
 	}
 }
 

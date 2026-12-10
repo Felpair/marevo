@@ -35,6 +35,9 @@ TUN и сессиями делают бинарники.
 - MTU, IPv4-адрес, маска и флаг UP задаются классическими ioctl
   (`SIOCSIFMTU`, `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFFLAGS`) на сокете
   `AF_INET`. Маршрут к подсети ядро добавляет само.
+- IPv6 на интерфейсе отключается (`disable_ipv6`): туннель пока возит только
+  IPv4, а иначе ядро назначает интерфейсу link-local адрес и шлёт в туннель
+  router solicitation (их было видно в tcpdump на узле).
 - Нужны права `CAP_NET_ADMIN`: запуск от root или
   `setcap cap_net_admin+ep <бинарник>`.
 - Интерфейс без `IFF_PERSIST` исчезает, когда закрыт последний дескриптор,
