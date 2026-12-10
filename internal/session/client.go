@@ -116,7 +116,7 @@ func Dial(ctx context.Context, link transport.Link, cfg ClientConfig) (*Session,
 			link: link, ownsLink: true,
 			timers: cfg.Timers, queue: cfg.QueueSize, now: cfg.Now,
 		})
-		go s.clientReadLoop()
+		go s.linkReadLoop()
 		s.start()
 		return s, nil
 	}
@@ -147,7 +147,10 @@ func awaitResponse(ctx context.Context, link transport.Link, hs *crypto.Handshak
 	}
 }
 
-func (s *Session) clientReadLoop() {
+// linkReadLoop reads packets from the session's own Link and dispatches
+// data packets addressed to this session. Used by both the client (Dial)
+// and the stream responder (Respond); the UDP server demuxes separately.
+func (s *Session) linkReadLoop() {
 	for {
 		pkts, err := s.link.ReadPackets(context.Background())
 		if err != nil {
