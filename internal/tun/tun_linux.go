@@ -68,6 +68,12 @@ func Open(cfg Config) (Device, error) {
 	ifr.SetUint16(flags)
 	if err := unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr); err != nil {
 		unix.Close(fd)
+		if errors.Is(err, unix.EBUSY) {
+			return nil, fmt.Errorf("tun: interface %q is already in use: is another marevo-node or marevo-client running? (%w)", cfg.Name, err)
+		}
+		if errors.Is(err, unix.EPERM) {
+			return nil, fmt.Errorf("tun: creating %q needs root or CAP_NET_ADMIN (%w)", cfg.Name, err)
+		}
 		return nil, fmt.Errorf("tun: TUNSETIFF: %w", err)
 	}
 	name := ifr.Name()
