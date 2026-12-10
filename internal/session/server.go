@@ -130,7 +130,7 @@ func NewServer(conn transport.PacketConn, cfg ServerConfig) (*Server, error) {
 func (s *Server) Serve(ctx context.Context) error {
 	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
 	defer stop()
-	var touched []*Session
+	var rb rxBatcher
 	for {
 		dgs, err := s.conn.ReadBatch(context.Background())
 		if err != nil {
@@ -142,7 +142,8 @@ func (s *Server) Serve(ctx context.Context) error {
 			return err
 		}
 		// Packets of one batch usually belong to one session: remember the
-		// last lookup instead of taking the lock for every packet.
+		// last lookup instead of taking the lock for every packet. The
+		// batcher decrypts them across cores, then applies them in order.
 		var lastIdx uint32
 		var last *Session
 		for _, d := range dgs {
@@ -165,19 +166,10 @@ func (s *Server) Serve(ctx context.Context) error {
 					s.unknownSession.Add(1)
 					continue
 				}
-				last.handleData(pkt, d.Addr)
-				if !last.touched {
-					last.touched = true
-					touched = append(touched, last)
-				}
+				rb.add(last, pkt, d.Addr)
 			}
 		}
-		for _, t := range touched {
-			t.touched = false
-			t.flush()
-		}
-		clear(touched)
-		touched = touched[:0]
+		rb.run()
 	}
 }
 

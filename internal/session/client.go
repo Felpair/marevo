@@ -151,6 +151,7 @@ func awaitResponse(ctx context.Context, link transport.Link, hs *crypto.Handshak
 // data packets addressed to this session. Used by both the client (Dial)
 // and the stream responder (Respond); the UDP server demuxes separately.
 func (s *Session) linkReadLoop() {
+	var rb rxBatcher
 	for {
 		pkts, err := s.link.ReadPackets(context.Background())
 		if err != nil {
@@ -160,9 +161,9 @@ func (s *Session) linkReadLoop() {
 		for _, pkt := range pkts {
 			if packetType(pkt) == typeData && len(pkt) >= dataHeaderSize &&
 				binary.BigEndian.Uint32(pkt[4:8]) == s.localIndex {
-				s.handleData(pkt, netipZero)
+				rb.add(s, pkt, netipZero)
 			}
 		}
-		s.flush()
+		rb.run()
 	}
 }

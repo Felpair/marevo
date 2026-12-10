@@ -115,7 +115,6 @@ type Session struct {
 	// Receive path: used only by the single reader goroutine
 	// (client read loop or server dispatcher).
 	replay crypto.ReplayWindow
-	rbuf   []byte
 
 	link     transport.Link
 	ownsLink bool
@@ -176,7 +175,6 @@ func newSession(p sessionParams) *Session {
 		peer:        p.peer,
 		send:        p.send,
 		recv:        p.recv,
-		rbuf:        make([]byte, transport.MaxPacketSize),
 		link:        p.link,
 		ownsLink:    p.ownsLink,
 		timers:      p.timers.withDefaults(),
@@ -321,31 +319,57 @@ func (s *Session) SendBatch(ctx context.Context, frames []frame.Frame) error {
 	sb := sendBatchPool.Get().(*sendBatch)
 	defer sb.release()
 
+	// Phase 1 (serial): encode each frame into one plaintext arena and
+	// record its offset and the counter value for its packet. Offsets, not
+	// slices, survive the arena's growth.
 	tooLarge := false
 	for i := range frames {
-		pt, err := frame.Append(sb.pt[:0], &frames[i])
-		sb.pt = pt
+		start := len(sb.pt)
+		pt, err := frame.Append(sb.pt, &frames[i])
 		if err != nil {
 			return err
 		}
-		if len(pt) > maxPT {
+		sb.pt = pt
+		plen := len(pt) - start
+		if plen > maxPT {
 			tooLarge = true
+			sb.pt = sb.pt[:start]
 			continue
 		}
-		start, need := len(sb.arena), len(pt)+DataOverhead
-		if cap(sb.arena)-start < need {
-			// Packets already sealed keep pointing at the old array.
-			sb.arena = make([]byte, 0, max(2*cap(sb.arena), need))
-			start = 0
-		}
-		out, err := s.sealN(sb.arena[start:start], first+uint64(i), pt)
-		if err != nil {
-			return err
-		}
-		sb.arena = sb.arena[:start+len(out)]
-		sb.pkts = append(sb.pkts, out)
-		sb.bytes += len(out)
+		sb.jobs = append(sb.jobs, sealJob{nonce: first + uint64(i), ptOff: start, ptLen: plen})
 	}
+
+	// Lay out the output arena so every packet has a disjoint slot.
+	total := 0
+	for i := range sb.jobs {
+		sb.jobs[i].outOff = total
+		total += sb.jobs[i].ptLen + DataOverhead
+	}
+	if cap(sb.out) < total {
+		sb.out = make([]byte, total)
+	}
+	sb.out = sb.out[:total]
+
+	// Phase 2 (parallel): seal each packet into its slot. sealN only reads
+	// the CipherState, so sealing different packets is independent.
+	parallelFor(len(sb.jobs), func(i int) {
+		j := &sb.jobs[i]
+		pt := sb.pt[j.ptOff : j.ptOff+j.ptLen]
+		dst := sb.out[j.outOff : j.outOff : j.outOff+j.ptLen+DataOverhead]
+		out, err := s.sealN(dst, j.nonce, pt)
+		j.outLen, j.err = len(out), err
+	})
+
+	// Phase 3 (serial): collect packets in order.
+	for i := range sb.jobs {
+		if sb.jobs[i].err != nil {
+			return sb.jobs[i].err
+		}
+		j := sb.jobs[i]
+		sb.pkts = append(sb.pkts, sb.out[j.outOff:j.outOff+j.outLen])
+		sb.bytes += j.outLen
+	}
+
 	if len(sb.pkts) > 0 {
 		if err := s.link.WritePackets(ctx, sb.pkts); err != nil {
 			return err
@@ -362,26 +386,38 @@ func (s *Session) SendBatch(ctx context.Context, frames []frame.Frame) error {
 	return nil
 }
 
+type sealJob struct {
+	nonce          uint64
+	ptOff, ptLen   int
+	outOff, outLen int
+	err            error
+}
+
 type sendBatch struct {
-	pt    []byte
-	arena []byte
+	pt    []byte // concatenated plaintexts
+	out   []byte // concatenated sealed packets
+	jobs  []sealJob
 	pkts  [][]byte
 	bytes int
 }
 
 var sendBatchPool = sync.Pool{New: func() any {
 	return &sendBatch{
-		pt:    make([]byte, 0, transport.MaxPacketSize),
-		arena: make([]byte, 0, 128<<10),
+		pt:  make([]byte, 0, 128<<10),
+		out: make([]byte, 0, 160<<10),
 	}
 }}
 
 func (b *sendBatch) release() {
-	if cap(b.arena) > 1<<20 {
-		b.arena = make([]byte, 0, 128<<10) // do not keep a rare huge batch
+	if cap(b.out) > 2<<20 { // do not keep a rare huge batch
+		b.out = make([]byte, 0, 160<<10)
+		b.pt = make([]byte, 0, 128<<10)
 	}
-	b.arena = b.arena[:0]
+	b.pt = b.pt[:0]
+	b.out = b.out[:0]
 	b.bytes = 0
+	clear(b.jobs)
+	b.jobs = b.jobs[:0]
 	clear(b.pkts)
 	b.pkts = b.pkts[:0]
 	sendBatchPool.Put(b)
@@ -499,46 +535,6 @@ func (s *Session) closedErr() error {
 type remoteSetter interface {
 	Remote() netip.AddrPort
 	SetRemote(netip.AddrPort)
-}
-
-// handleData processes one data packet. Must be called from a single
-// goroutine. from is the source address on the server (for roaming) and
-// the zero value on the client.
-func (s *Session) handleData(pkt []byte, from netip.AddrPort) {
-	if len(pkt) < DataOverhead || s.State() != StateActive {
-		return
-	}
-	n := binary.BigEndian.Uint64(pkt[8:16])
-	if !s.replay.Check(n) {
-		s.replayed.Add(1)
-		return
-	}
-	var hdr [dataHeaderSize]byte
-	copy(hdr[:], pkt[:dataHeaderSize])
-	pt, err := s.recv.DecryptWithNonce(s.rbuf[:0], n, hdr[:], pkt[dataHeaderSize:])
-	if err != nil {
-		s.invalid.Add(1)
-		return // forged or corrupted: drop silently
-	}
-	if !s.replay.Update(n) {
-		s.replayed.Add(1)
-		return
-	}
-	s.rxPackets.Add(1)
-	s.rxBytes.Add(uint64(len(pkt)))
-	s.lastRecv.Store(s.now().UnixNano())
-	s.waitingSince.Store(0)
-
-	// Roaming: only an authenticated packet may move the peer address.
-	if from.IsValid() {
-		if r, ok := s.link.(remoteSetter); ok && r.Remote() != from {
-			r.SetRemote(from)
-		}
-	}
-
-	if err := frame.DecodePacket(pt, s.handleFrame); err != nil && !errors.Is(err, errStopDecode) {
-		s.closeLocal(fmt.Errorf("%w: %v", ErrProtocol, err))
-	}
 }
 
 var errStopDecode = errors.New("stop")

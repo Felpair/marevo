@@ -258,7 +258,7 @@ func (s *H2Server) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	addr, _ := netip.ParseAddrPort(r.RemoteAddr)
-	stream := &h2ServerStream{body: r.Body, w: w, flush: flusher.Flush, done: make(chan struct{})}
+	stream := &h2ServerStream{body: r.Body, reqs: make(chan h2WriteReq), done: make(chan struct{})}
 	select {
 	case s.accept <- h2Accepted{stream, netip.AddrPortFrom(addr.Addr().Unmap().WithZone(""), addr.Port())}:
 	case <-s.done:
@@ -267,12 +267,25 @@ func (s *H2Server) handle(w http.ResponseWriter, r *http.Request) {
 	case <-r.Context().Done():
 		return
 	}
-	// Block until the session closes the stream; returning would end the
-	// HTTP response and tear down the tunnel.
-	select {
-	case <-stream.done:
-	case <-r.Context().Done():
-	case <-s.done:
+	// The response writer belongs to this goroutine only: pump outgoing
+	// packets here (the session writes from another goroutine via reqs),
+	// while the session reads the request body on its own goroutine. That
+	// is the one split net/http allows for a duplex HTTP/2 stream.
+	for {
+		select {
+		case req := <-stream.reqs:
+			_, err := w.Write(req.p)
+			if err == nil {
+				flusher.Flush()
+			}
+			req.done <- err
+		case <-stream.done:
+			return
+		case <-r.Context().Done():
+			return
+		case <-s.done:
+			return
+		}
 	}
 }
 
@@ -315,31 +328,39 @@ func (s *H2Server) Close() error {
 }
 
 // h2ServerStream turns one HTTP/2 request/response into a duplex stream.
+// Reads come straight from the request body; writes are handed to the
+// handler goroutine over reqs, so the response writer is only ever touched
+// there.
+type h2WriteReq struct {
+	p    []byte
+	done chan error
+}
+
 type h2ServerStream struct {
-	body  io.ReadCloser
-	w     io.Writer
-	flush func()
-	done  chan struct{}
-	once  sync.Once
-	wmu   sync.Mutex
-	wErr  error
+	body io.ReadCloser
+	reqs chan h2WriteReq
+	done chan struct{}
+	once sync.Once
 }
 
 func (s *h2ServerStream) Read(p []byte) (int, error) { return s.body.Read(p) }
 
 func (s *h2ServerStream) Write(p []byte) (int, error) {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	if s.wErr != nil {
-		return 0, s.wErr
+	req := h2WriteReq{p: p, done: make(chan error, 1)}
+	select {
+	case s.reqs <- req:
+	case <-s.done:
+		return 0, errH2Closed
 	}
-	n, err := s.w.Write(p)
-	if err != nil {
-		s.wErr = err
-		return n, err
+	select {
+	case err := <-req.done:
+		if err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	case <-s.done:
+		return 0, errH2Closed
 	}
-	s.flush()
-	return n, nil
 }
 
 // Close ends the stream: the handler returns and the request body is
@@ -351,3 +372,5 @@ func (s *h2ServerStream) Close() error {
 	})
 	return nil
 }
+
+var errH2Closed = errors.New("transport: h2 stream closed")
