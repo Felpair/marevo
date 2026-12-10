@@ -22,7 +22,10 @@ var version = "dev"
 func main() {
 	d := config.DefaultClient()
 	configPath := flag.String("config", "", "TOML configuration file (see configs/client.example.toml)")
-	flag.String("server", d.Server, "node address, e.g. 192.168.252.2:51820")
+	flag.String("transport", d.Transport, "udp or h2 (HTTP/2)")
+	flag.String("h2-url", "", "node URL for -transport h2, e.g. https://example.org/")
+	flag.String("h2-ca", "", "extra CA certificate (PEM) for a self-signed node")
+	flag.String("server", d.Server, "node address for -transport udp, e.g. 192.168.252.2:51820")
 	flag.String("server-key", d.ServerPublicKey, "node public key (base64)")
 	flag.String("key", d.PrivateKeyFile, "private key file")
 	flag.String("tun", d.Tunnel.Name, "TUN interface name")
@@ -96,6 +99,12 @@ func applyFlag(c *config.Client, f *flag.Flag) error {
 	b := v == "true"
 	atoi := func() (int, error) { return strconv.Atoi(v) }
 	switch f.Name {
+	case "transport":
+		c.Transport = v
+	case "h2-url":
+		c.H2.URL = v
+	case "h2-ca":
+		c.H2.CAFile = v
 	case "server":
 		c.Server = v
 	case "server-key":

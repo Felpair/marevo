@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -48,6 +49,26 @@ type Observability struct {
 	PprofListen   string `toml:"pprof_listen"`
 }
 
+// NodeH2 is the node's HTTP/2 listener (ADR-0004). Empty Listen: off.
+type NodeH2 struct {
+	Listen     string `toml:"listen"`      // e.g. ":443"
+	CertFile   string `toml:"cert_file"`   // PEM certificate chain
+	KeyFile    string `toml:"key_file"`    // PEM private key
+	Path       string `toml:"path"`        // tunnel path, default "/"
+	CookieName string `toml:"cookie_name"` // knock cookie, default "sid"
+	// Cover is the operator's own site that every non-tunnel request is
+	// proxied to, e.g. "http://127.0.0.1:8080". Empty: plain 404.
+	Cover string `toml:"cover"`
+}
+
+// ClientH2 is the client side of the HTTP/2 transport.
+type ClientH2 struct {
+	URL        string `toml:"url"`         // https://host[:port]/path
+	CAFile     string `toml:"ca_file"`     // extra CA (self-signed node); empty: system roots
+	ServerName string `toml:"server_name"` // TLS name, default: the URL's host
+	CookieName string `toml:"cookie_name"` // default "sid"
+}
+
 // Peer is one client allowed to connect to a node.
 type Peer struct {
 	Name      string `toml:"name"`
@@ -63,6 +84,7 @@ type Node struct {
 	UDP            UDP           `toml:"udp"`
 	Egress         Egress        `toml:"egress"`
 	Observability  Observability `toml:"observability"`
+	H2             NodeH2        `toml:"h2"`
 	// PeersFile is an optional file in the old "<key> <ip> [name]" format;
 	// its entries are added to Peers.
 	PeersFile string `toml:"peers_file"`
@@ -71,6 +93,8 @@ type Node struct {
 
 // Client is the configuration of marevo-client.
 type Client struct {
+	Transport       string        `toml:"transport"` // udp | h2
+	H2              ClientH2      `toml:"h2"`
 	Server          string        `toml:"server"`
 	ServerPublicKey string        `toml:"server_public_key"`
 	PrivateKeyFile  string        `toml:"private_key_file"`
@@ -111,6 +135,7 @@ func DefaultNode() Node {
 // DefaultClient returns a client configuration with every default filled in.
 func DefaultClient() Client {
 	return Client{
+		Transport:      "udp",
 		PrivateKeyFile: "client.key",
 		Tunnel:         defaultTunnel("10.77.0.2/24"),
 		UDP:            defaultUDP(),
@@ -229,9 +254,13 @@ type PeerEntry struct {
 // the full list of peers (including those from PeersFile).
 func (c Node) Validate() (netip.Prefix, []PeerEntry, error) {
 	var e errs
-	if !validListen(c.Listen) || c.Listen == "" {
+	if c.Listen == "" && c.H2.Listen == "" {
+		e.add("nothing to listen on: set listen (UDP) and/or h2.listen")
+	}
+	if !validListen(c.Listen) {
 		e.add("listen must be host:port or :port, got %q", c.Listen)
 	}
+	c.H2.validate(&e)
 	if c.PrivateKeyFile == "" {
 		e.add("private_key_file is required")
 	}
@@ -257,6 +286,27 @@ func (c Node) Validate() (netip.Prefix, []PeerEntry, error) {
 		e.add("no peers: add [[peer]] sections or peers_file")
 	}
 	return prefix, entries, e.err()
+}
+
+func (h NodeH2) validate(e *errs) {
+	if h.Listen == "" {
+		return
+	}
+	if !validListen(h.Listen) {
+		e.add("h2.listen must be host:port or :port, got %q", h.Listen)
+	}
+	if h.CertFile == "" || h.KeyFile == "" {
+		e.add("h2.cert_file and h2.key_file are required when h2.listen is set")
+	}
+	if h.Path != "" && !strings.HasPrefix(h.Path, "/") {
+		e.add("h2.path must start with /, got %q", h.Path)
+	}
+	if h.Cover != "" {
+		u, err := url.Parse(h.Cover)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			e.add("h2.cover must be an http(s) URL like http://127.0.0.1:8080, got %q", h.Cover)
+		}
+	}
 }
 
 func validatePeers(peers []Peer, prefix netip.Prefix, e *errs) []PeerEntry {
@@ -340,9 +390,11 @@ func readPeersFile(path string) ([]Peer, error) {
 
 // ClientResolved is a validated client configuration.
 type ClientResolved struct {
-	Server    netip.AddrPort
+	Server    netip.AddrPort // UDP transport only
 	ServerKey [32]byte
 	Prefix    netip.Prefix
+	H2URL     *url.URL // h2 transport only
+	H2Port    uint16   // port of H2URL, 443 if not given
 }
 
 // Validate checks the client configuration.
@@ -350,8 +402,27 @@ func (c Client) Validate() (ClientResolved, error) {
 	var e errs
 	var r ClientResolved
 	var err error
-	if r.Server, err = netip.ParseAddrPort(c.Server); err != nil {
-		e.add("server must be IP:port, got %q", c.Server)
+	switch c.Transport {
+	case "udp":
+		if r.Server, err = netip.ParseAddrPort(c.Server); err != nil {
+			e.add("server must be IP:port, got %q", c.Server)
+		}
+	case "h2":
+		u, err := url.Parse(c.H2.URL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+			e.add("h2.url must be https://host[:port]/path, got %q", c.H2.URL)
+			break
+		}
+		r.H2URL, r.H2Port = u, 443
+		if p := u.Port(); p != "" {
+			var n int
+			if _, err := fmt.Sscan(p, &n); err != nil || n < 1 || n > 65535 {
+				e.add("h2.url: bad port %q", p)
+			}
+			r.H2Port = uint16(n)
+		}
+	default:
+		e.add("transport must be \"udp\" or \"h2\", got %q", c.Transport)
 	}
 	if r.ServerKey, err = keys.Decode(c.ServerPublicKey); err != nil {
 		e.add("server_public_key: %v", err)

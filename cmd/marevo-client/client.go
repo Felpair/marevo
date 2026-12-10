@@ -2,9 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
+	"os"
 	"os/signal"
 	"sync/atomic"
 	"syscall"
@@ -41,6 +46,21 @@ func run(log *slog.Logger, cfg config.Client) error {
 		return err
 	}
 
+	// The node's address, fixed for the whole run: routes and the kill
+	// switch are built for it, so with h2 the host is resolved once here,
+	// before traffic is steered into the tunnel, and reconnects dial it.
+	nodeAddr, proto := res.Server, "udp"
+	var h2tls *tls.Config
+	if cfg.Transport == "h2" {
+		proto = "tcp"
+		if nodeAddr, err = resolveNode(res.H2URL.Hostname(), res.H2Port); err != nil {
+			return err
+		}
+		if h2tls, err = clientTLS(cfg.H2, res.H2URL.Hostname()); err != nil {
+			return err
+		}
+	}
+
 	dev, err := tun.Open(tun.Config{Name: cfg.Tunnel.Name, MTU: cfg.Tunnel.MTU, Addr: res.Prefix, Offload: cfg.Tunnel.Offload})
 	if err != nil {
 		return err
@@ -49,7 +69,7 @@ func run(log *slog.Logger, cfg config.Client) error {
 
 	full := cfg.Route == "all"
 	if full {
-		cleanup, err := routeAll(log, dev, res.Server.Addr())
+		cleanup, err := routeAll(log, dev, nodeAddr.Addr())
 		if err != nil {
 			return err
 		}
@@ -62,7 +82,7 @@ func run(log *slog.Logger, cfg config.Client) error {
 				return err
 			}
 		}
-		k, err := killswitch.Enable(killswitch.Config{Tun: dev.Name(), Server: res.Server, LAN: lan})
+		k, err := killswitch.Enable(killswitch.Config{Tun: dev.Name(), Server: nodeAddr, Proto: proto, LAN: lan})
 		if err != nil {
 			return err
 		}
@@ -93,23 +113,36 @@ func run(log *slog.Logger, cfg config.Client) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Info("client started", "version", version, "server", res.Server, "tun", dev.Name(), "addr", res.Prefix,
+	log.Info("client started", "version", version, "transport", cfg.Transport, "node", nodeAddr, "tun", dev.Name(), "addr", res.Prefix,
 		"tun_offload", dev.Offload(), "pubkey", keys.Encode(key.Public))
 
 	udp := transport.UDPOptions{Batch: cfg.UDP.Batch, GSO: cfg.UDP.GSO, GRO: cfg.UDP.GRO}
 	go tunToSession(ctx, log, dev, &c.cur, udp.Batch)
 
 	scfg := session.ClientConfig{Static: key, ServerStatic: res.ServerKey[:]}
-	backoff := time.Second
-	for ctx.Err() == nil {
-		link, err := transport.DialUDP(res.Server.String(), transport.DatagramLinkConfig{UDP: &udp})
+	dial := func() (transport.Link, error) {
+		if cfg.Transport == "h2" {
+			return transport.DialH2(ctx, transport.H2ClientConfig{
+				URL: res.H2URL.String(), TLS: h2tls, ServerKey: res.ServerKey[:],
+				CookieName: cfg.H2.CookieName, DialAddr: nodeAddr.String(),
+			})
+		}
+		link, err := transport.DialUDP(nodeAddr.String(), transport.DatagramLinkConfig{UDP: &udp})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if conn, ok := link.Conn().(*transport.UDPConn); ok && c.udpOpts.Load() == nil {
 			o := conn.Options()
 			c.udpOpts.Store(&o)
 			log.Info("udp", "options", o.String())
+		}
+		return link, nil
+	}
+	backoff := time.Second
+	for ctx.Err() == nil {
+		link, err := dial()
+		if err != nil {
+			return err
 		}
 		start := time.Now()
 		s, err := session.Dial(ctx, link, scfg)
@@ -139,6 +172,54 @@ func run(log *slog.Logger, cfg config.Client) error {
 	}
 	log.Info("shutting down")
 	return nil
+}
+
+// resolveNode turns the node's host name into one address. An IP literal
+// is used as is; a name is resolved now, through the normal (pre-tunnel)
+// network, and IPv4 is preferred since the tunnel is IPv4.
+func resolveNode(host string, port uint16) (netip.AddrPort, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return netip.AddrPortFrom(ip.Unmap(), port), nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return netip.AddrPort{}, fmt.Errorf("resolve %s: %w", host, err)
+	}
+	for _, ip := range ips {
+		if ip.Unmap().Is4() {
+			return netip.AddrPortFrom(ip.Unmap(), port), nil
+		}
+	}
+	if len(ips) == 0 {
+		return netip.AddrPort{}, errors.New("resolve " + host + ": no addresses")
+	}
+	return netip.AddrPortFrom(ips[0], port), nil
+}
+
+// clientTLS builds the TLS config for h2: system roots plus an optional
+// extra CA (for a node with a self-signed certificate).
+func clientTLS(c config.ClientH2, host string) (*tls.Config, error) {
+	tc := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+	if c.ServerName != "" {
+		tc.ServerName = c.ServerName
+	}
+	if c.CAFile != "" {
+		pem, err := os.ReadFile(c.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("h2.ca_file: %w", err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("h2.ca_file: no PEM certificates in %s", c.CAFile)
+		}
+		tc.RootCAs = pool
+	}
+	return tc, nil
 }
 
 // tunToSession sends packets from the TUN interface through the current

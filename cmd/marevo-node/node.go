@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httputil"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"sort"
@@ -15,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Felpair/marevo/internal/config"
+	"github.com/Felpair/marevo/internal/crypto"
 	"github.com/Felpair/marevo/internal/debugsrv"
 	"github.com/Felpair/marevo/internal/egress"
 	"github.com/Felpair/marevo/internal/frame"
@@ -43,13 +48,21 @@ func newPeerTable(peers []config.PeerEntry) *peerTable {
 type node struct {
 	log    *slog.Logger
 	load   func() (config.Node, error)
+	key    crypto.KeyPair
 	peers  atomic.Pointer[peerTable]
 	router router
-	srv    *session.Server
-	conn   *transport.UDPConn
+	srv    *session.Server     // nil when UDP is off
+	conn   *transport.UDPConn  // nil when UDP is off
+	h2     *transport.H2Server // nil when HTTP/2 is off
 	dev    tun.Device
 
 	reloadOK, reloadFailed atomic.Uint64
+	h2OK, h2Failed         atomic.Uint64
+}
+
+func (n *node) authorize(k session.PeerKey) bool {
+	_, ok := n.peers.Load().byKey[k]
+	return ok
 }
 
 func run(log *slog.Logger, load func() (config.Node, error)) error {
@@ -69,7 +82,7 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 		return err
 	}
 
-	n := &node{log: log, load: load, router: router{routes: map[netip.Addr]route{}}}
+	n := &node{log: log, load: load, key: key, router: router{routes: map[netip.Addr]route{}}}
 	n.peers.Store(newPeerTable(peers))
 
 	n.dev, err = tun.Open(tun.Config{Name: cfg.Tunnel.Name, MTU: cfg.Tunnel.MTU, Addr: subnet, Offload: cfg.Tunnel.Offload})
@@ -98,20 +111,27 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 	}
 
 	udp := transport.UDPOptions{Batch: cfg.UDP.Batch, GSO: cfg.UDP.GSO, GRO: cfg.UDP.GRO}
-	if n.conn, err = transport.ListenUDPWith(cfg.Listen, udp); err != nil {
-		return err
+	if cfg.Listen != "" {
+		if n.conn, err = transport.ListenUDPWith(cfg.Listen, udp); err != nil {
+			return err
+		}
+		n.srv, err = session.NewServer(n.conn, session.ServerConfig{Static: key, Authorize: n.authorize})
+		if err != nil {
+			return err
+		}
+		defer n.srv.Close()
 	}
-	n.srv, err = session.NewServer(n.conn, session.ServerConfig{
-		Static: key,
-		Authorize: func(k session.PeerKey) bool {
-			_, ok := n.peers.Load().byKey[k]
-			return ok
-		},
-	})
-	if err != nil {
-		return err
+	if cfg.H2.Listen != "" {
+		if n.h2, err = listenH2(cfg.H2, key); err != nil {
+			return fmt.Errorf("h2: %w", err)
+		}
+		defer n.h2.Close()
+		cover := cfg.H2.Cover
+		if cover == "" {
+			cover = "404"
+		}
+		log.Info("h2 listening", "addr", n.h2.Addr(), "path", orDefault(cfg.H2.Path, transport.DefaultH2Path), "cover", cover)
 	}
-	defer n.srv.Close()
 
 	if err := metrics.Serve(log, cfg.Observability.MetricsListen, n.registry(udp)); err != nil {
 		return fmt.Errorf("metrics: %w", err)
@@ -123,15 +143,27 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
 
-	rcv, snd := n.conn.Buffers()
-	log.Info("node started", "version", version, "listen", n.conn.LocalAddr(), "tun", n.dev.Name(),
-		"addr", subnet, "mtu", cfg.Tunnel.MTU, "pubkey", keys.Encode(key.Public), "peers", len(peers),
-		"udp_rcvbuf", rcv, "udp_sndbuf", snd, "udp", n.conn.Options().String(), "tun_offload", n.dev.Offload())
+	attrs := []any{"version", version, "tun", n.dev.Name(), "addr", subnet, "mtu", cfg.Tunnel.MTU,
+		"pubkey", keys.Encode(key.Public), "peers", len(peers), "tun_offload", n.dev.Offload()}
+	if n.conn != nil {
+		rcv, snd := n.conn.Buffers()
+		attrs = append(attrs, "udp_listen", n.conn.LocalAddr(), "udp_rcvbuf", rcv, "udp_sndbuf", snd,
+			"udp", n.conn.Options().String())
+	}
+	if n.h2 != nil {
+		attrs = append(attrs, "h2_listen", n.h2.Addr())
+	}
+	log.Info("node started", attrs...)
 
-	errc := make(chan error, 2)
-	go func() { errc <- n.srv.Serve(ctx) }()
+	errc := make(chan error, 3)
 	go func() { errc <- n.tunToSessions(ctx, udp.Batch) }()
-	go n.acceptLoop(ctx)
+	if n.srv != nil {
+		go func() { errc <- n.srv.Serve(ctx) }()
+		go n.acceptLoop(ctx)
+	}
+	if n.h2 != nil {
+		go n.h2Loop(ctx)
+	}
 
 	for {
 		select {
@@ -192,6 +224,7 @@ func (n *node) reload() {
 type route struct {
 	s    *session.Session
 	peer config.PeerEntry
+	via  string // "udp" or "h2"
 }
 
 // router maps tunnel addresses to sessions.
@@ -200,10 +233,16 @@ type router struct {
 	routes map[netip.Addr]route
 }
 
+// set installs a route; a previous session for the same address (the
+// client reconnected, possibly over the other transport) is closed.
 func (r *router) set(rt route) {
 	r.mu.Lock()
+	old, had := r.routes[rt.peer.IP]
 	r.routes[rt.peer.IP] = rt
 	r.mu.Unlock()
+	if had && old.s != rt.s {
+		old.s.Close()
+	}
 }
 
 func (r *router) removeIf(ip netip.Addr, s *session.Session) {
@@ -237,15 +276,84 @@ func (n *node) acceptLoop(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		p, ok := n.peers.Load().byKey[s.Peer()]
-		if !ok { // removed by a reload between handshake and here
-			s.Close()
-			continue
-		}
-		n.router.set(route{s: s, peer: p})
-		n.log.Info("client connected", "peer", p.Name, "ip", p.IP)
-		go n.sessionToTun(ctx, s, p)
+		n.attach(ctx, s, "udp")
 	}
+}
+
+// attach routes a fresh session to its client's tunnel address.
+func (n *node) attach(ctx context.Context, s *session.Session, via string) {
+	p, ok := n.peers.Load().byKey[s.Peer()]
+	if !ok { // removed by a reload between handshake and here
+		s.Close()
+		return
+	}
+	n.router.set(route{s: s, peer: p, via: via})
+	n.log.Info("client connected", "peer", p.Name, "ip", p.IP, "transport", via)
+	go n.sessionToTun(ctx, s, p)
+}
+
+// h2Loop accepts HTTP/2 tunnel streams; each runs its own handshake, so a
+// slow or silent client cannot hold up the others.
+func (n *node) h2Loop(ctx context.Context) {
+	for {
+		rwc, addr, err := n.h2.Accept(ctx)
+		if err != nil {
+			return
+		}
+		go func() {
+			link := transport.NewStreamLink(rwc)
+			hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			// A stream does not observe ctx while blocked in Read: closing
+			// it is what enforces the handshake deadline.
+			stop := context.AfterFunc(hctx, func() { link.Close() })
+			s, err := session.Respond(hctx, link, session.RespondConfig{Static: n.key, Authorize: n.authorize})
+			timedOut := !stop()
+			cancel()
+			if err == nil && timedOut {
+				s.Close()
+				err = context.DeadlineExceeded
+			}
+			if err != nil {
+				n.h2Failed.Add(1)
+				link.Close()
+				n.log.Debug("h2 handshake failed", "from", addr, "err", err)
+				return
+			}
+			n.h2OK.Add(1)
+			n.attach(ctx, s, "h2")
+		}()
+	}
+}
+
+// listenH2 loads the certificate and starts the HTTP/2 listener with the
+// operator's cover site behind it.
+func listenH2(c config.NodeH2, key crypto.KeyPair) (*transport.H2Server, error) {
+	cert, err := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
+	if err != nil {
+		return nil, err
+	}
+	var fallback http.Handler
+	if c.Cover != "" {
+		u, err := url.Parse(c.Cover)
+		if err != nil {
+			return nil, err
+		}
+		fallback = httputil.NewSingleHostReverseProxy(u)
+	}
+	return transport.ListenH2(c.Listen, transport.H2ServerConfig{
+		TLS:        &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		ServerKey:  key.Public[:],
+		Path:       c.Path,
+		CookieName: c.CookieName,
+		Fallback:   fallback,
+	})
+}
+
+func orDefault(v, d string) string {
+	if v == "" {
+		return d
+	}
+	return v
 }
 
 // sessionToTun writes the client's IP packets into the TUN interface.
@@ -333,7 +441,11 @@ func (n *node) registry(udp transport.UDPOptions) *metrics.Registry {
 	r := metrics.NewRegistry()
 	start := float64(time.Now().Unix())
 	r.GaugeVec("marevo_build_info", "Version and active data path features.", func(e metrics.Emit) {
-		e(1, "version", version, "role", "node", "udp", n.conn.Options().String(),
+		udpInfo := "off"
+		if n.conn != nil {
+			udpInfo = n.conn.Options().String()
+		}
+		e(1, "version", version, "role", "node", "udp", udpInfo, "h2", fmt.Sprint(n.h2 != nil),
 			"tun_offload", fmt.Sprint(n.dev.Offload()))
 	})
 	r.Gauge("marevo_start_time_seconds", "Unix time the process started.", func() float64 { return start })
@@ -341,27 +453,43 @@ func (n *node) registry(udp transport.UDPOptions) *metrics.Registry {
 		return float64(len(n.peers.Load().list))
 	})
 	r.Gauge("marevo_sessions", "Connected clients.", func() float64 { return float64(len(n.router.snapshot())) })
-	r.CounterVec("marevo_handshakes_total", "Handshakes by result; rejected ones get no answer.", func(e metrics.Emit) {
-		st := n.srv.Stats()
+	r.CounterVec("marevo_h2_handshakes_total", "Handshakes over HTTP/2 by result.", func(e metrics.Emit) {
+		e(float64(n.h2OK.Load()), "result", "ok")
+		e(float64(n.h2Failed.Load()), "result", "error")
+	})
+	r.CounterVec("marevo_handshakes_total", "UDP handshakes by result; rejected ones get no answer.", func(e metrics.Emit) {
+		var st session.ServerStats
+		if n.srv != nil {
+			st = n.srv.Stats()
+		}
 		e(float64(st.HandshakesOK), "result", "ok")
 		e(float64(st.HandshakesBad), "result", "malformed")
 		e(float64(st.HandshakesUnknownKey), "result", "unknown_key")
 		e(float64(st.HandshakesClockSkew), "result", "clock_skew")
 		e(float64(st.HandshakesReplay), "result", "replay")
 	})
-	r.Counter("marevo_unknown_session_packets_total", "Data packets for a session the node does not have.",
-		func() float64 { return float64(n.srv.Stats().UnknownSessionPackets) })
+	r.Counter("marevo_unknown_session_packets_total", "UDP data packets for a session the node does not have.",
+		func() float64 {
+			if n.srv == nil {
+				return 0
+			}
+			return float64(n.srv.Stats().UnknownSessionPackets)
+		})
 	r.CounterVec("marevo_config_reloads_total", "Configuration reloads (SIGHUP).", func(e metrics.Emit) {
 		e(float64(n.reloadOK.Load()), "result", "ok")
 		e(float64(n.reloadFailed.Load()), "result", "error")
 	})
-	r.GaugeVec("marevo_peer_connected", "1 if the client is connected.", func(e metrics.Emit) {
-		on := map[netip.Addr]bool{}
+	r.GaugeVec("marevo_peer_connected", "1 if the client is connected; transport is udp, h2 or none.", func(e metrics.Emit) {
+		via := map[netip.Addr]string{}
 		for _, rt := range n.router.snapshot() {
-			on[rt.peer.IP] = true
+			via[rt.peer.IP] = rt.via
 		}
 		for _, p := range n.peers.Load().list {
-			e(metrics.Bool(on[p.IP]), "peer", p.Name)
+			t, on := via[p.IP]
+			if !on {
+				t = "none"
+			}
+			e(metrics.Bool(on), "peer", p.Name, "transport", t)
 		}
 	})
 	perPeer := func(name, help string, v func(session.Stats) float64, gauge bool) {
@@ -389,7 +517,9 @@ func (n *node) registry(udp transport.UDPOptions) *metrics.Registry {
 		r.Counter("marevo_tun_malformed_total", "Packets from the kernel that could not be parsed.",
 			func() float64 { return float64(d.Malformed()) })
 	}
-	r.Counter("marevo_udp_gro_coalesced_total", "Received UDP buffers that carried several datagrams.",
-		func() float64 { return float64(n.conn.Coalesced()) })
+	if n.conn != nil {
+		r.Counter("marevo_udp_gro_coalesced_total", "Received UDP buffers that carried several datagrams.",
+			func() float64 { return float64(n.conn.Coalesced()) })
+	}
 	return r
 }

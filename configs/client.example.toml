@@ -1,7 +1,9 @@
 # Marevo client. Shown values are the defaults; keys marked "required"
 # must be set. Command-line flags override this file.
 
-server = "203.0.113.10:51820"                                    # required
+transport = "udp"      # udp or h2
+
+server = "203.0.113.10:51820"                                    # required for udp
 server_public_key = "qzoVpluLJN16ffJku6SN/FGemfYJ6Y5WRMbvN6/0Jno="  # required
 private_key_file = "client.key"
 
@@ -9,6 +11,13 @@ route = "all"          # all: everything through the tunnel; subnet: only 10.77.
 kill_switch = true     # with route = "all": nothing leaves outside the tunnel
 allow_lan = true       # keep the directly connected networks reachable
 dns = ["1.1.1.1"]      # resolve names through the tunnel (systemd-resolved)
+
+# Used when transport = "h2". The host is resolved once at start.
+[h2]
+url = "https://example.org/"   # node's h2 listener and path
+ca_file = ""                   # extra CA for a self-signed node certificate
+server_name = ""               # TLS name; default: the URL's host
+cookie_name = "sid"
 
 [tunnel]
 name = "marevo0"

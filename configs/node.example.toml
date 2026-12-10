@@ -2,7 +2,7 @@
 # defaults. Command-line flags override this file.
 # Reload the [[peer]] list without restart: kill -HUP <pid> (or systemctl reload).
 
-listen = ":51820"
+listen = ":51820"          # UDP transport; "" turns UDP off (then h2.listen is required)
 private_key_file = "/etc/marevo/node.key"   # create with: marevo-ctl genkey -out ...
 
 [tunnel]
@@ -25,6 +25,16 @@ client_to_client = false
 [observability]
 metrics_listen = ""        # e.g. "127.0.0.1:9100" for Prometheus
 pprof_listen = ""          # e.g. "127.0.0.1:6060"
+
+# HTTP/2 transport (ADR-0004): clients may connect over HTTPS instead of UDP.
+# Off while listen is empty. Requests without the knock go to your own site.
+[h2]
+listen = ""                 # e.g. ":443"
+cert_file = ""              # PEM chain, e.g. /etc/letsencrypt/live/example.org/fullchain.pem
+key_file = ""               # PEM key
+path = "/"                  # tunnel path
+cookie_name = "sid"
+cover = ""                  # your site, e.g. "http://127.0.0.1:8080"; empty = 404
 
 # One section per client (required: at least one).
 [[peer]]

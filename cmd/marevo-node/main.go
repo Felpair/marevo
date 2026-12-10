@@ -23,7 +23,7 @@ var version = "dev"
 func main() {
 	d := config.DefaultNode()
 	configPath := flag.String("config", "", "TOML configuration file (see configs/node.example.toml)")
-	flag.String("listen", d.Listen, "UDP address to listen on")
+	flag.String("listen", d.Listen, "UDP address to listen on; empty disables UDP")
 	flag.String("key", d.PrivateKeyFile, "private key file")
 	flag.String("peers", "peers.txt", "allowed clients in the old \"<key> <ip> [name]\" format")
 	flag.String("tun", d.Tunnel.Name, "TUN interface name")
@@ -37,6 +37,10 @@ func main() {
 	flag.Bool("udp-gso", d.UDP.GSO, "UDP segmentation offload on send (needs -batch > 1)")
 	flag.Bool("udp-gro", d.UDP.GRO, "UDP receive coalescing (needs -batch > 1)")
 	flag.Bool("tun-offload", d.Tunnel.Offload, "exchange TCP superpackets with the kernel over TUN (TSO/GRO)")
+	flag.String("h2-listen", "", "also accept clients over HTTP/2 on this address, e.g. :443")
+	flag.String("h2-cert", "", "TLS certificate (PEM) for -h2-listen")
+	flag.String("h2-key", "", "TLS private key (PEM) for -h2-listen")
+	flag.String("h2-cover", "", "your own site for non-tunnel requests, e.g. http://127.0.0.1:8080")
 	flag.String("metrics", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9100")
 	flag.String("pprof", "", "serve Go profiles on this address, e.g. 127.0.0.1:6060")
 	debug := flag.Bool("debug", false, "verbose logging")
@@ -128,6 +132,14 @@ func applyFlag(c *config.Node, f *flag.Flag) error {
 		c.UDP.GRO = b
 	case "tun-offload":
 		c.Tunnel.Offload = b
+	case "h2-listen":
+		c.H2.Listen = v
+	case "h2-cert":
+		c.H2.CertFile = v
+	case "h2-key":
+		c.H2.KeyFile = v
+	case "h2-cover":
+		c.H2.Cover = v
 	case "metrics":
 		c.Observability.MetricsListen = v
 	case "pprof":

@@ -194,3 +194,37 @@ dns = ["one.one.one.one"]
 		}
 	}
 }
+
+func TestH2Validation(t *testing.T) {
+	k := pub(t)
+	peer := "[[peer]]\npublic_key = \"" + k + "\"\naddress = \"10.77.0.2\"\n"
+	cases := map[string]struct {
+		body string
+		ok   bool
+	}{
+		"h2 only":            {"listen = \"\"\n[h2]\nlisten = \":443\"\ncert_file = \"c\"\nkey_file = \"k\"\n" + peer, true},
+		"nothing to listen":  {"listen = \"\"\n" + peer, false},
+		"h2 without cert":    {"[h2]\nlisten = \":443\"\n" + peer, false},
+		"bad cover":          {"[h2]\nlisten = \":443\"\ncert_file = \"c\"\nkey_file = \"k\"\ncover = \"127.0.0.1:8080\"\n" + peer, false},
+		"path without slash": {"[h2]\nlisten = \":443\"\ncert_file = \"c\"\nkey_file = \"k\"\npath = \"api\"\n" + peer, false},
+	}
+	for name, c := range cases {
+		n, err := LoadNode(write(t, c.body))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, _, err := n.Validate(); (err == nil) != c.ok {
+			t.Errorf("%s: ok=%v, err=%v", name, c.ok, err)
+		}
+	}
+
+	cl, _ := LoadClient(write(t, "transport = \"h2\"\nserver_public_key = \""+k+"\"\n[h2]\nurl = \"https://example.org:8443/x\"\n"))
+	r, err := cl.Validate()
+	if err != nil || r.H2Port != 8443 || r.H2URL.Hostname() != "example.org" {
+		t.Fatalf("h2 client: %+v %v", r, err)
+	}
+	cl, _ = LoadClient(write(t, "transport = \"h2\"\nserver_public_key = \""+k+"\"\n[h2]\nurl = \"http://example.org/\"\n"))
+	if _, err := cl.Validate(); err == nil {
+		t.Fatal("plain http URL accepted")
+	}
+}

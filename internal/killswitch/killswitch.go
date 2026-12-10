@@ -24,7 +24,8 @@ const table = "marevo_client"
 // Config describes what may leave the machine outside the tunnel.
 type Config struct {
 	Tun    string         // TUN interface: everything through it is allowed
-	Server netip.AddrPort // the node: UDP to it carries the tunnel
+	Server netip.AddrPort // the node: packets to it carry the tunnel
+	Proto  string         // "udp" (default) or "tcp" (HTTP/2 transport)
 	// LAN are directly connected networks that stay reachable (printers,
 	// router admin page, SSH into the machine). Empty: no LAN access.
 	LAN []netip.Prefix
@@ -68,7 +69,11 @@ func Ruleset(cfg Config) string {
 	if srv.Is6() {
 		family = "ip6"
 	}
-	fmt.Fprintf(&b, "\t\t%s daddr %s udp dport %d accept\n", family, srv, cfg.Server.Port())
+	proto := cfg.Proto
+	if proto != "tcp" {
+		proto = "udp"
+	}
+	fmt.Fprintf(&b, "\t\t%s daddr %s %s dport %d accept\n", family, srv, proto, cfg.Server.Port())
 
 	// DHCP keeps the physical interface's own address alive.
 	b.WriteString("\t\tudp sport 68 udp dport 67 accept\n")

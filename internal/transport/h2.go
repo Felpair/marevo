@@ -79,7 +79,12 @@ type H2ClientConfig struct {
 	Secret     []byte      // knock secret; if nil, derived from ServerKey
 	ServerKey  []byte      // node public key, used to derive Secret
 	CookieName string      // default "sid"
-	Now        func() time.Time
+	// DialAddr, if set, is the IP:port to connect to instead of resolving
+	// the URL's host; TLS and the Host header still use the URL's host.
+	// The client sets it so reconnects go to the address its routes and
+	// kill switch were built for.
+	DialAddr string
+	Now      func() time.Time
 }
 
 // DialH2 opens one full-duplex HTTP/2 stream and returns it as a Link.
@@ -103,6 +108,12 @@ func DialH2(ctx context.Context, cfg H2ClientConfig) (Link, error) {
 		now = time.Now
 	}
 	tr := &http2.Transport{TLSClientConfig: cfg.TLS}
+	if cfg.DialAddr != "" {
+		tr.DialTLSContext = func(ctx context.Context, network, _ string, tc *tls.Config) (net.Conn, error) {
+			d := &tls.Dialer{Config: tc}
+			return d.DialContext(ctx, network, cfg.DialAddr)
+		}
+	}
 
 	pr, pw := io.Pipe()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.URL, pr)
@@ -331,7 +342,12 @@ func (s *h2ServerStream) Write(p []byte) (int, error) {
 	return n, nil
 }
 
+// Close ends the stream: the handler returns and the request body is
+// closed, which also unblocks a pending Read.
 func (s *h2ServerStream) Close() error {
-	s.once.Do(func() { close(s.done) })
+	s.once.Do(func() {
+		close(s.done)
+		s.body.Close()
+	})
 	return nil
 }
