@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Felpair/marevo/internal/crypto"
@@ -60,6 +61,42 @@ type Server struct {
 	accept    chan *Session
 	done      chan struct{}
 	closeOnce sync.Once
+
+	// Handshake outcomes and stray packets, read by metrics. The server
+	// never answers failures, so these counters are the only trace of them.
+	hsOK, hsBad, hsUnknownKey, hsClockSkew, hsReplay atomic.Uint64
+	unknownSession                                   atomic.Uint64
+}
+
+// ServerStats is a snapshot of the server's counters.
+type ServerStats struct {
+	HandshakesOK uint64
+	// Rejected handshakes by reason: malformed or not for this key,
+	// unknown client key, clock difference too large, repeated message 1.
+	HandshakesBad, HandshakesUnknownKey, HandshakesClockSkew, HandshakesReplay uint64
+	// UnknownSessionPackets are data packets for an index the server does
+	// not have, e.g. from a client of a session closed or replaced.
+	UnknownSessionPackets uint64
+}
+
+// Stats returns the server counters; safe from any goroutine.
+func (s *Server) Stats() ServerStats {
+	return ServerStats{
+		HandshakesOK: s.hsOK.Load(), HandshakesBad: s.hsBad.Load(),
+		HandshakesUnknownKey: s.hsUnknownKey.Load(), HandshakesClockSkew: s.hsClockSkew.Load(),
+		HandshakesReplay: s.hsReplay.Load(), UnknownSessionPackets: s.unknownSession.Load(),
+	}
+}
+
+// Sessions returns the active sessions.
+func (s *Server) Sessions() []*Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*Session, 0, len(s.byPeer))
+	for _, sess := range s.byPeer {
+		out = append(out, sess)
+	}
+	return out
 }
 
 func NewServer(conn transport.PacketConn, cfg ServerConfig) (*Server, error) {
@@ -125,6 +162,7 @@ func (s *Server) Serve(ctx context.Context) error {
 					s.mu.Unlock()
 				}
 				if last == nil {
+					s.unknownSession.Add(1)
 					continue
 				}
 				last.handleData(pkt, d.Addr)
@@ -145,6 +183,7 @@ func (s *Server) Serve(ctx context.Context) error {
 
 func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort) {
 	if len(pkt) != initSize {
+		s.hsBad.Add(1)
 		return
 	}
 	hs, err := crypto.NewHandshake(crypto.Config{Prologue: prologue, Static: s.cfg.Static, Rand: s.cfg.Rand})
@@ -155,23 +194,27 @@ func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort
 	// the DoS cookie (УС-04) will gate it under load.
 	payload, _, _, err := hs.ReadMessage(nil, pkt[initHeaderSize:])
 	if err != nil || len(payload) != initPayloadSize {
+		s.hsBad.Add(1)
 		return
 	}
 	var peer PeerKey
 	copy(peer[:], hs.PeerStatic())
 	if !s.cfg.Authorize(peer) {
+		s.hsUnknownKey.Add(1)
 		return
 	}
 
 	ts := int64(binary.BigEndian.Uint64(payload[:8]))
 	clientIndex := binary.BigEndian.Uint32(payload[8:])
 	if skew := s.cfg.Now().UnixNano() - ts; skew > int64(s.cfg.MaxClockSkew) || -skew > int64(s.cfg.MaxClockSkew) {
+		s.hsClockSkew.Add(1)
 		return
 	}
 
 	s.mu.Lock()
 	if ts <= s.lastTS[peer] { // replayed or reordered message 1
 		s.mu.Unlock()
+		s.hsReplay.Add(1)
 		return
 	}
 	s.lastTS[peer] = ts
@@ -216,6 +259,7 @@ func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort
 		return
 	}
 	sess.start()
+	s.hsOK.Add(1)
 	select {
 	case s.accept <- sess:
 	default:

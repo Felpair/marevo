@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -435,6 +436,52 @@ func TestOneWayTrafficStaysUp(t *testing.T) {
 	}
 	if cli.State() != StateActive {
 		t.Fatalf("one-way traffic killed the session: %v", cli.Err())
+	}
+}
+
+func TestStats(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, rl := e.dial(t, e.clientCfg(), nil)
+	srvSess, _ := e.srv.Accept(ctx)
+	for i := 0; i < 10; i++ {
+		_ = cli.Send(ctx, data(1, "0123456789"))
+	}
+	_ = cli.SendBatch(ctx, []frame.Frame{data(1, "a"), data(1, "b")})
+	for i := 0; i < 12; i++ {
+		if _, err := srvSess.Recv(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One replay and one forgery. The forgery needs a counter not seen
+	// yet, or the replay window drops it before decryption (and counts it
+	// as a replay, which is right).
+	pkts := rl.packets(typeData)
+	rawSend(t, e, pkts[0])
+	bad := append([]byte(nil), pkts[1]...)
+	binary.BigEndian.PutUint64(bad[8:16], 1<<40)
+	rawSend(t, e, bad)
+	// Unknown client key.
+	stranger := e.clientCfg()
+	stranger.Static, _ = crypto.GenerateKeyPair(nil)
+	stranger.HandshakeTimeout = 150 * time.Millisecond
+	sl, _ := transport.DialUDP(e.addr, transport.DatagramLinkConfig{})
+	_, _ = Dial(ctx, sl, stranger)
+
+	waitFor(t, func() bool {
+		st := srvSess.Stats()
+		return st.Replayed >= 1 && st.Invalid >= 1
+	})
+	c, sv := cli.Stats(), srvSess.Stats()
+	if c.TxPackets < 12 || sv.RxPackets < 12 || c.TxBytes == 0 || sv.RxBytes < 12*uint64(DataOverhead) {
+		t.Fatalf("client %+v server %+v", c, sv)
+	}
+	ss := e.srv.Stats()
+	if ss.HandshakesOK != 1 || ss.HandshakesUnknownKey == 0 {
+		t.Fatalf("server stats %+v", ss)
+	}
+	if n := len(e.srv.Sessions()); n != 1 {
+		t.Fatalf("%d sessions listed", n)
 	}
 }
 

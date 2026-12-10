@@ -102,9 +102,27 @@ echo "$CLI_PUB 10.77.0.2 test-client" > "$WORK/peers.txt"
 # real process.
 start_node() {
   ip netns exec "$NODE_NS" "$BIN/marevo-node" -listen ":$PORT" -key "$WORK/node.key" \
-    -peers "$WORK/peers.txt" -addr 10.77.0.1/24 >>"$WORK/node.log" 2>&1 &
+    -peers "$WORK/peers.txt" -addr 10.77.0.1/24 -metrics 127.0.0.1:9100 >>"$WORK/node.log" 2>&1 &
   NODE_PID=$!
 }
+# The same node, described by a TOML file instead of flags.
+start_node_config() {
+  cat > "$WORK/node.toml" <<CFG
+listen = ":$PORT"
+private_key_file = "$WORK/node.key"
+peers_file = "$WORK/peers.txt"
+[tunnel]
+address = "10.77.0.1/24"
+[observability]
+metrics_listen = "127.0.0.1:9100"
+CFG
+  ip netns exec "$NODE_NS" "$BIN/marevo-node" -config "$WORK/node.toml" >>"$WORK/node.log" 2>&1 &
+  NODE_PID=$!
+}
+metric() { # name [label-filter] -> value of the first matching line
+  ip netns exec "$NODE_NS" curl -s http://127.0.0.1:9100/metrics | grep "^$1" | grep -- "${2:-}" | head -1 | awk '{print $2}'
+}
+connects() { grep -c 'msg=connected' "$WORK/client.log" || true; }
 start_client() {
   ip netns exec "$CLI_NS" "$BIN/marevo-client" -server "192.168.100.1:$PORT" -server-key "$NODE_PUB" \
     -key "$WORK/client.key" -addr 10.77.0.2/24 >>"$WORK/client.log" 2>&1 &
@@ -161,10 +179,46 @@ if in_cli curl -sS --max-time 3 -o /dev/null "http://$INET:25/blob" 2>/dev/null;
 fi
 echo "port 25 refused, as configured"
 
-step "restart node, client must reconnect"
+step "metrics"
+[[ "$(metric marevo_sessions)" == 1 ]] || fail "marevo_sessions is not 1"
+TX=$(metric marevo_peer_tx_bytes_total 'peer="test-client"')
+[[ "${TX:-0}" -gt 2000000 ]] || fail "peer tx bytes $TX after a 2 MB download"
+[[ "$(metric marevo_handshakes_total 'result="ok"')" -ge 1 ]] || fail "no ok handshake counted"
+metric marevo_build_info >/dev/null
+ip netns exec "$NODE_NS" curl -s http://127.0.0.1:9100/metrics | grep -E '^marevo_(sessions|peer_tx_bytes|handshakes_total\{result="ok"|build_info)'
+
+step "reload: removing the client disconnects it, adding it back lets it in"
+cp "$WORK/peers.txt" "$WORK/peers.bak"
+: > "$WORK/peers.txt"
+OTHER=$("$BIN/marevo-ctl" genkey -out "$WORK/other.key")
+echo "$OTHER 10.77.0.9 someone-else" > "$WORK/peers.txt"
+kill -HUP "$NODE_PID"
+for _ in $(seq 40); do [[ "$(metric marevo_sessions)" == 0 ]] && break; sleep 0.25; done
+[[ "$(metric marevo_sessions)" == 0 ]] || fail "removed client still connected"
+grep -q 'msg="peers reloaded"' "$WORK/node.log" || fail "no reload in the log"
+sleep 3   # the client retries and must be refused
+[[ "$(metric marevo_handshakes_total 'result="unknown_key"')" -ge 1 ]] || fail "removed client was not refused"
+BEFORE=$(connects)
+cp "$WORK/peers.bak" "$WORK/peers.txt"
+kill -HUP "$NODE_PID"
+for _ in $(seq 160); do (( $(connects) > BEFORE )) && break; sleep 0.25; done
+(( $(connects) > BEFORE )) || fail "client not readmitted after reload"
+wait_ping "$INET" 20 || fail "no traffic after readmission"
+echo "reload works both ways"
+
+step "broken config on reload keeps the old peers"
+echo "this is not a valid line" > "$WORK/peers.txt"
+kill -HUP "$NODE_PID"
+sleep 0.5
+grep -q 'msg="reload failed' "$WORK/node.log" || fail "broken reload not reported"
+[[ "$(metric marevo_sessions)" == 1 ]] || fail "broken reload dropped the client"
+cp "$WORK/peers.bak" "$WORK/peers.txt"
+echo "kept the old list"
+
+step "restart node from a TOML config, client must reconnect"
 kill "$NODE_PID"; wait "$NODE_PID" 2>/dev/null || true
 in_node nft list tables | grep -q marevo && fail "nft table left after node exit"
-start_node
+start_node_config
 wait_ping "$INET" 60 || fail "no reconnect"
 in_cli ping -c 3 -i 0.2 "$INET"
 

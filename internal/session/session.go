@@ -128,6 +128,12 @@ type Session struct {
 	queueMax int64
 	dropped  atomic.Uint64
 
+	// Traffic counters (wire bytes, headers included), read by metrics.
+	rxPackets, rxBytes atomic.Uint64
+	txPackets, txBytes atomic.Uint64
+	invalid            atomic.Uint64 // failed authentication: forged or corrupted
+	replayed           atomic.Uint64 // repeated or too old counter
+
 	// Receive path, owned by the reader goroutine: frames decoded since
 	// the last flush and the arena their payloads are copied into.
 	pending []frame.Frame
@@ -193,12 +199,31 @@ func (s *Session) start() { go s.keepaliveLoop() }
 
 // Accessors.
 
-func (s *Session) State() State               { return State(s.state.Load()) }
-func (s *Session) Peer() PeerKey              { return s.peer }
-func (s *Session) LocalIndex() uint32         { return s.localIndex }
-func (s *Session) Done() <-chan struct{}      { return s.done }
-func (s *Session) RTT() time.Duration         { return time.Duration(s.rtt.Load()) }
-func (s *Session) DroppedFrames() uint64      { return s.dropped.Load() }
+func (s *Session) State() State          { return State(s.state.Load()) }
+func (s *Session) Peer() PeerKey         { return s.peer }
+func (s *Session) LocalIndex() uint32    { return s.localIndex }
+func (s *Session) Done() <-chan struct{} { return s.done }
+func (s *Session) RTT() time.Duration    { return time.Duration(s.rtt.Load()) }
+func (s *Session) DroppedFrames() uint64 { return s.dropped.Load() }
+
+// Stats is a snapshot of a session's counters.
+type Stats struct {
+	RxPackets, RxBytes uint64
+	TxPackets, TxBytes uint64
+	Invalid, Replayed  uint64
+	DroppedFrames      uint64
+	RTT                time.Duration
+}
+
+// Stats returns the current counters; safe from any goroutine.
+func (s *Session) Stats() Stats {
+	return Stats{
+		RxPackets: s.rxPackets.Load(), RxBytes: s.rxBytes.Load(),
+		TxPackets: s.txPackets.Load(), TxBytes: s.txBytes.Load(),
+		Invalid: s.invalid.Load(), Replayed: s.replayed.Load(),
+		DroppedFrames: s.dropped.Load(), RTT: s.RTT(),
+	}
+}
 func (s *Session) Props() transport.LinkProps { return s.link.Props() }
 
 // Err returns why the session closed, or nil while it is active.
@@ -246,6 +271,8 @@ func (s *Session) sendFrames(ctx context.Context, expectReply bool, frames ...fr
 	if err := s.link.WritePacket(ctx, pkt); err != nil {
 		return err
 	}
+	s.txPackets.Add(1)
+	s.txBytes.Add(uint64(len(pkt)))
 	now := s.now().UnixNano()
 	s.lastSend.Store(now)
 	if expectReply {
@@ -317,11 +344,14 @@ func (s *Session) SendBatch(ctx context.Context, frames []frame.Frame) error {
 		}
 		sb.arena = sb.arena[:start+len(out)]
 		sb.pkts = append(sb.pkts, out)
+		sb.bytes += len(out)
 	}
 	if len(sb.pkts) > 0 {
 		if err := s.link.WritePackets(ctx, sb.pkts); err != nil {
 			return err
 		}
+		s.txPackets.Add(uint64(len(sb.pkts)))
+		s.txBytes.Add(uint64(sb.bytes))
 		now := s.now().UnixNano()
 		s.lastSend.Store(now)
 		s.waitingSince.CompareAndSwap(0, now)
@@ -336,6 +366,7 @@ type sendBatch struct {
 	pt    []byte
 	arena []byte
 	pkts  [][]byte
+	bytes int
 }
 
 var sendBatchPool = sync.Pool{New: func() any {
@@ -350,6 +381,7 @@ func (b *sendBatch) release() {
 		b.arena = make([]byte, 0, 128<<10) // do not keep a rare huge batch
 	}
 	b.arena = b.arena[:0]
+	b.bytes = 0
 	clear(b.pkts)
 	b.pkts = b.pkts[:0]
 	sendBatchPool.Put(b)
@@ -478,17 +510,22 @@ func (s *Session) handleData(pkt []byte, from netip.AddrPort) {
 	}
 	n := binary.BigEndian.Uint64(pkt[8:16])
 	if !s.replay.Check(n) {
+		s.replayed.Add(1)
 		return
 	}
 	var hdr [dataHeaderSize]byte
 	copy(hdr[:], pkt[:dataHeaderSize])
 	pt, err := s.recv.DecryptWithNonce(s.rbuf[:0], n, hdr[:], pkt[dataHeaderSize:])
 	if err != nil {
+		s.invalid.Add(1)
 		return // forged or corrupted: drop silently
 	}
 	if !s.replay.Update(n) {
+		s.replayed.Add(1)
 		return
 	}
+	s.rxPackets.Add(1)
+	s.rxBytes.Add(uint64(len(pkt)))
 	s.lastRecv.Store(s.now().UnixNano())
 	s.waitingSince.Store(0)
 

@@ -1,0 +1,41 @@
+# Marevo node. Every key is optional unless marked; shown values are the
+# defaults. Command-line flags override this file.
+# Reload the [[peer]] list without restart: kill -HUP <pid> (or systemctl reload).
+
+listen = ":51820"
+private_key_file = "/etc/marevo/node.key"   # create with: marevo-ctl genkey -out ...
+
+[tunnel]
+name = "marevo0"
+address = "10.77.0.1/24"   # the node's address and the tunnel network
+mtu = 1360                 # at most 1360: one packet per UDP datagram
+offload = true             # TCP superpackets over TUN (ADR-0002)
+
+[udp]
+batch = 32                 # datagrams per system call; 1 = no batching
+gso = true
+gro = true
+
+[egress]
+enabled = true             # NAT clients out to the internet
+wan = ""                   # empty: the interface of the default route
+block_tcp = [25]           # ports clients may not reach
+client_to_client = false
+
+[observability]
+metrics_listen = ""        # e.g. "127.0.0.1:9100" for Prometheus
+pprof_listen = ""          # e.g. "127.0.0.1:6060"
+
+# One section per client (required: at least one).
+[[peer]]
+name = "laptop"
+public_key = "v7jNRzA4zvaMF8wxsxSewoQ3imIFLYlHYVg4Z9hN0E4="
+address = "10.77.0.2"
+
+# [[peer]]
+# name = "phone"
+# public_key = "..."
+# address = "10.77.0.3"
+
+# Optional: also read peers from a file in the old "<key> <ip> [name]" format.
+# peers_file = "/etc/marevo/peers.txt"

@@ -7,9 +7,10 @@
 
 ```
 marevo-node ──► session (Server) ──► transport (UDP)
+            ├──► config
             ├──► tun
             ├──► egress ──► route
-            ├──► debugsrv
+            ├──► metrics, debugsrv
             └──► keys
 ```
 
@@ -17,8 +18,42 @@ marevo-node ──► session (Server) ──► transport (UDP)
 
 | Файл | Назначение |
 | --- | --- |
-| `main.go` | Флаги, запуск, маршрутизация пакетов между TUN и сессиями |
-| `peers.go` | Разбор файла разрешённых клиентов |
+| `main.go` | Флаги, загрузка конфигурации, наложение флагов поверх файла |
+| `node.go` | Запуск, таблица клиентов, перечитывание по SIGHUP, маршрутизация, метрики |
+
+### Конфигурация (main.go)
+
+Настройки: значения по умолчанию → файл `-config` (TOML, пример —
+`configs/node.example.toml`) → флаги, заданные явно. Без `-config` узел
+описывается одними флагами, как раньше (`-peers` по умолчанию `peers.txt`).
+
+### Перечитывание (node.go)
+
+`kill -HUP <pid>` перечитывает конфигурацию (файл и флаги) и применяет
+**только список клиентов**: таблица клиентов заменяется целиком и атомарно.
+Клиенты, которых больше нет или у которых сменился адрес, сразу
+отключаются, и их новые рукопожатия отклоняются (`unknown_key` в метриках).
+Если файл сломан, ошибка пишется в лог, а прежний список остаётся.
+
+### Метрики (node.go)
+
+`-metrics 127.0.0.1:9100` или `observability.metrics_listen`:
+
+| Метрика | Что показывает |
+| --- | --- |
+| `marevo_build_info{version,role,udp,tun_offload}` | Версия и включённые механизмы пути данных |
+| `marevo_sessions`, `marevo_peers_configured` | Подключено / разрешено |
+| `marevo_peer_connected{peer}` | 1 для подключённых клиентов из списка |
+| `marevo_handshakes_total{result}` | `ok`, `malformed`, `unknown_key`, `clock_skew`, `replay` — узел на отказы не отвечает, так что это единственный след |
+| `marevo_peer_{rx,tx}_{bytes,packets}_total{peer}` | Трафик клиента (на проводе, с заголовками) в текущей сессии |
+| `marevo_peer_invalid_packets_total`, `marevo_peer_replayed_packets_total` | Поддельные и повторённые пакеты |
+| `marevo_peer_dropped_frames_total` | Отброшено, потому что запись в TUN не успевала |
+| `marevo_peer_rtt_seconds{peer}` | Последний измеренный RTT |
+| `marevo_unknown_session_packets_total` | Пакеты для несуществующей сессии |
+| `marevo_config_reloads_total{result}` | Перечитывания: `ok` / `error` |
+| `marevo_tun_malformed_total`, `marevo_udp_gro_coalesced_total` | Нераспознанные пакеты от ядра; склеенные GRO буферы |
+
+Счётчики клиента обнуляются при его переподключении (это счётчики сессии).
 
 ### main.go
 
@@ -52,24 +87,28 @@ marevo-node ──► session (Server) ──► transport (UDP)
 
 ### peers.go
 
-Файл разрешённых клиентов:
+Клиенты — секции `[[peer]]` в конфиге или файл в старом формате
+(`peers_file`, флаг `-peers`):
 
 ```
 # <публичный ключ>                              <IP в туннеле> [имя]
 v7jNRzA4zvaMF8wxsxSewoQ3imIFLYlHYVg4Z9hN0E4=   10.77.0.2      laptop
 ```
 
-Проверяется при запуске: ключи и адреса уникальны, адреса внутри подсети
-узла и не совпадают с адресом самого узла.
+Проверка — в `internal/config`: ключи, адреса и имена уникальны, адреса
+внутри сети туннеля и не совпадают с адресом узла.
 
 ## Запуск
 
 ```bash
+sudo ./marevo-node -config /etc/marevo/node.toml
+# или по-старому, флагами:
 sudo ./marevo-node -key node.key -peers peers.txt -addr 10.77.0.1/24 -listen :51820
 ```
 
 | Флаг | По умолчанию | Назначение |
 | --- | --- | --- |
+| `-config` | — | Файл конфигурации TOML; флаги ниже переопределяют его |
 | `-listen` | `:51820` | UDP-адрес |
 | `-key` | `node.key` | Приватный ключ узла (права 0600) |
 | `-peers` | `peers.txt` | Разрешённые клиенты |
@@ -84,6 +123,8 @@ sudo ./marevo-node -key node.key -peers peers.txt -addr 10.77.0.1/24 -listen :51
 | `-udp-gso` | `true` | UDP GSO при отправке (нужен `-batch` > 1) |
 | `-udp-gro` | `true` | UDP GRO при приёме (нужен `-batch` > 1) |
 | `-tun-offload` | `true` | TCP-суперпакеты между ядром и туннелем через TUN (ADR-0002) |
+| `-metrics` | — | Метрики Prometheus на этом адресе, например `127.0.0.1:9100` |
+| `-version` | — | Напечатать версию и выйти |
 | `-pprof` | — | Профили Go на этом адресе, например `127.0.0.1:6060` (см. `internal/debugsrv`) |
 | `-debug` | `false` | Подробный лог (отброшенные пакеты и т. п.) |
 
@@ -104,5 +145,4 @@ sudo ./marevo-node -key node.key -peers peers.txt -addr 10.77.0.1/24 -listen :51
 ## Что дальше
 
 - QoS и NAT66 в `egress`.
-- Конфиг-файл вместо флагов, перечитывание списка клиентов без перезапуска.
-- Метрики Prometheus.
+- Unit-файл `systemd` и `ExecReload` для SIGHUP.

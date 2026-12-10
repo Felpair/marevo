@@ -1,0 +1,26 @@
+# Marevo client. Shown values are the defaults; keys marked "required"
+# must be set. Command-line flags override this file.
+
+server = "203.0.113.10:51820"                                    # required
+server_public_key = "qzoVpluLJN16ffJku6SN/FGemfYJ6Y5WRMbvN6/0Jno="  # required
+private_key_file = "client.key"
+
+route = "all"          # all: everything through the tunnel; subnet: only 10.77.0.0/24
+kill_switch = true     # with route = "all": nothing leaves outside the tunnel
+allow_lan = true       # keep the directly connected networks reachable
+dns = ["1.1.1.1"]      # resolve names through the tunnel (systemd-resolved)
+
+[tunnel]
+name = "marevo0"
+address = "10.77.0.2/24"   # must match this client's address on the node
+mtu = 1360
+offload = true
+
+[udp]
+batch = 32
+gso = true
+gro = true
+
+[observability]
+metrics_listen = ""
+pprof_listen = ""

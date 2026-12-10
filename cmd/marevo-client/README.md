@@ -7,6 +7,7 @@ TUN-интерфейса — режим IP. Переподключается с�
 
 ```
 marevo-client ──► session (Dial) ──► transport (UDP)
+              ├──► config
               ├──► tun
               ├──► route
               ├──► killswitch ──► nft
@@ -18,8 +19,21 @@ marevo-client ──► session (Dial) ──► transport (UDP)
 
 | Файл | Назначение |
 | --- | --- |
-| `main.go` | Флаги, цикл подключения, перекачка пакетов TUN ⇄ сессия |
+| `main.go` | Флаги, загрузка конфигурации, наложение флагов поверх файла, `-cleanup` |
+| `client.go` | Запуск, цикл подключения, перекачка пакетов TUN ⇄ сессия, метрики |
 | `routes.go` | Весь трафик через туннель, DNS через туннель |
+
+### Конфигурация и метрики
+
+Настройки: значения по умолчанию → файл `-config` (пример —
+`configs/client.example.toml`) → флаги, заданные явно.
+
+Метрики (`-metrics` или `observability.metrics_listen`):
+`marevo_client_connected`, `marevo_client_connects_total`,
+`marevo_client_connect_failures_total`, `marevo_{rx,tx}_{bytes,packets}_total`,
+`marevo_invalid_packets_total`, `marevo_replayed_packets_total`,
+`marevo_dropped_frames_total`, `marevo_rtt_seconds`, `marevo_build_info`.
+Счётчики трафика — текущей сессии, обнуляются при переподключении.
 
 ### main.go
 
@@ -75,6 +89,7 @@ sudo ./marevo-client -server 192.168.252.2:51820 -server-key <ключ узла>
 
 | Флаг | По умолчанию | Назначение |
 | --- | --- | --- |
+| `-config` | — | Файл конфигурации TOML; флаги ниже переопределяют его |
 | `-server` | — | Адрес узла `IP:порт` |
 | `-server-key` | — | Публичный ключ узла (base64) |
 | `-key` | `client.key` | Приватный ключ клиента (права 0600) |
@@ -90,6 +105,8 @@ sudo ./marevo-client -server 192.168.252.2:51820 -server-key <ключ узла>
 | `-udp-gso` | `true` | UDP GSO при отправке (нужен `-batch` > 1) |
 | `-udp-gro` | `true` | UDP GRO при приёме (нужен `-batch` > 1) |
 | `-tun-offload` | `true` | TCP-суперпакеты между ядром и туннелем через TUN (ADR-0002) |
+| `-metrics` | — | Метрики Prometheus на этом адресе |
+| `-version` | — | Напечатать версию и выйти |
 | `-pprof` | — | Профили Go на этом адресе, например `127.0.0.1:6060` (см. `internal/debugsrv`) |
 | `-debug` | `false` | Подробный лог |
 
@@ -105,4 +122,4 @@ sudo ./marevo-client -server 192.168.252.2:51820 -server-key <ключ узла>
 
 - IPv6 через туннель вместо блокировки.
 - Режим потоков: SOCKS5-вход (модуль `proxy`).
-- Конфиг-файл и профили подключения.
+- Несколько профилей подключения в одном конфиге.
