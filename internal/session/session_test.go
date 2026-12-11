@@ -737,3 +737,33 @@ func TestNoPadderMeansNoPaddingFrames(t *testing.T) {
 		t.Fatalf("unexpected large default packet %d: padding leaked into default path", len(pkts[0]))
 	}
 }
+
+func TestObfsPaddingSkippedWhenTargetBelowSize(t *testing.T) {
+	// A target smaller than the packet must leave it untouched (padding
+	// never shrinks) and must not corrupt it.
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cfg := e.clientCfg()
+	cfg.Pad = func(ptLen int) int { return 10 } // below any real frame
+	cli, rl := e.dial(t, cfg, nil)
+	srv, err := e.srv.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := "hello world" // 11 bytes payload, plaintext well over 10
+	if err := cli.Send(ctx, data(1, msg)); err != nil {
+		t.Fatal(err)
+	}
+	f, err := srv.Recv(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(f.Payload) != msg {
+		t.Fatalf("payload corrupted: %q", f.Payload)
+	}
+	for i, p := range rl.packets(typeData) {
+		if len(p) >= 300 { // would indicate spurious padding
+			t.Fatalf("data packet %d unexpectedly large (%d): padding applied below target", i, len(p))
+		}
+	}
+}

@@ -220,6 +220,9 @@ func (s *Session) padTo(dst []byte, curLen int) []byte {
 		target = maxPT
 	}
 	if gap := target - curLen; gap >= frame.HeaderSize {
+		// On the rare AppendPadding error the packet is sent unpadded: it is
+		// safer to under-shape one packet than to drop or corrupt it, and
+		// this is the hot send path where logging is undesirable. Deliberate.
 		if padded, err := frame.AppendPadding(dst, gap); err == nil {
 			return padded
 		}

@@ -45,11 +45,23 @@ stream       = "none"             # StreamObfuscator name; "none"/"" = passthrou
 When `pad = true`, the binaries load the profile and set a pad function on
 the session: the **client** pads its `c2s` direction, the **node** pads
 `s2c`. A packet's plaintext is extended with a PADDING frame up to the
-nearest profile bucket (`SizeDist.PadTarget`), clamped to the packet MTU;
-PADDING is skipped on receive, so only the wire size changes. Both send
-paths are covered (`SendBatch` and single `sendFrames`), so keepalives and
-control frames are shaped too. With `pad = false` the pad function is nil and
-the path is byte-identical.
+nearest profile bucket (`SizeDist.PadTarget`), and PADDING is skipped on
+receive, so only the wire size changes. Both send paths are covered
+(`SendBatch` and single `sendFrames`), so keepalives and control frames are
+shaped too. With `pad = false` the pad function is nil and the path is
+byte-identical.
+
+Two clamps apply, in order: `PadTarget` clamps the target to the **profile
+MTU**, then `padTo` clamps it again to the session's **`MaxFramesSize()`**,
+so the wire packet always fits one datagram even if the profile was captured
+at a different MTU than the session runs at.
+
+Padding is **best-effort toward the target**: if the gap to the chosen
+bucket is smaller than a frame header (`frame.HeaderSize`), it cannot be
+expressed as a PADDING frame and the packet stays at its current size. And
+since padding never shrinks, a target below the packet's real size leaves it
+unchanged. In an ablation, expect most but not necessarily every packet to
+land exactly on a bucket.
 
 ## Plugging in an obfuscator by name
 

@@ -2,11 +2,19 @@ package obfs
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Felpair/marevo/internal/transport"
 )
+
+// regSeq gives each registration a process-unique name, so the global
+// registry's duplicate-panic does not trip under `go test -count=2`.
+var regSeq atomic.Uint64
+
+func uniqueName(p string) string { return fmt.Sprintf("%s-%d", p, regSeq.Add(1)) }
 
 // fakeLink is a minimal Link for identity checks.
 type fakeLink struct{ transport.Link }
@@ -61,12 +69,13 @@ func TestRegistryUnknownAndNone(t *testing.T) {
 }
 
 func TestRegisterAndResolve(t *testing.T) {
-	RegisterModule("test-mod", func(Options) (ObfsModule, error) { return PassModule{}, nil })
-	m, err := Module("test-mod", Options{})
+	name := uniqueName("test-mod")
+	RegisterModule(name, func(Options) (ObfsModule, error) { return PassModule{}, nil })
+	m, err := Module(name, Options{})
 	if err != nil || m == nil {
 		t.Fatalf("resolve registered module: %v, %v", m, err)
 	}
-	mods, err := Modules([]string{"test-mod", "none"}, Options{})
+	mods, err := Modules([]string{name, "none"}, Options{})
 	if err != nil || len(mods) != 2 {
 		t.Fatalf("Modules list: %v, %v", mods, err)
 	}

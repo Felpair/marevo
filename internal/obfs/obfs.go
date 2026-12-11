@@ -53,7 +53,11 @@ type ObfsModule interface {
 	// Name identifies the module in logs and config.
 	Name() string
 	// Wrap returns a Link that layers this module over next. Closing the
-	// returned Link must close next.
+	// returned Link must close next. Wrap is called once per link at setup
+	// (not per packet) and must not fail: validate everything — profile,
+	// role, params — in the ModuleFactory, which returns an error. If a
+	// future module genuinely needs to fail per link, change this to
+	// (transport.Link, error) before there are many implementors.
 	Wrap(next transport.Link) transport.Link
 }
 
