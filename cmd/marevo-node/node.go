@@ -25,6 +25,7 @@ import (
 	"github.com/Felpair/marevo/internal/frame"
 	"github.com/Felpair/marevo/internal/keys"
 	"github.com/Felpair/marevo/internal/metrics"
+	"github.com/Felpair/marevo/internal/obfs/profile"
 	"github.com/Felpair/marevo/internal/session"
 	"github.com/Felpair/marevo/internal/transport"
 	"github.com/Felpair/marevo/internal/tun"
@@ -55,6 +56,7 @@ type node struct {
 	conn   *transport.UDPConn  // nil when UDP is off
 	h2     *transport.H2Server // nil when HTTP/2 is off
 	dev    tun.Device
+	pad    func(ptLen int) int // obfs size padding for node->client; nil = off
 
 	reloadOK, reloadFailed atomic.Uint64
 	h2OK, h2Failed         atomic.Uint64
@@ -110,12 +112,21 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 		log.Info("egress enabled", "wan", e.WAN(), "blocked_tcp", ports, "client_to_client", ex.ClientToClient)
 	}
 
+	if cfg.Obfs.Pad {
+		prof, perr := profile.Load(cfg.Obfs.ProfileFile)
+		if perr != nil {
+			return fmt.Errorf("obfs profile: %w", perr)
+		}
+		n.pad = prof.SizeFor(profile.S2C).PadTarget
+		log.Info("obfs padding on", "profile", prof.Name, "dir", "s2c")
+	}
+
 	udp := transport.UDPOptions{Batch: cfg.UDP.Batch, GSO: cfg.UDP.GSO, GRO: cfg.UDP.GRO}
 	if cfg.Listen != "" {
 		if n.conn, err = transport.ListenUDPWith(cfg.Listen, udp); err != nil {
 			return err
 		}
-		n.srv, err = session.NewServer(n.conn, session.ServerConfig{Static: key, Authorize: n.authorize})
+		n.srv, err = session.NewServer(n.conn, session.ServerConfig{Static: key, Authorize: n.authorize, Pad: n.pad})
 		if err != nil {
 			return err
 		}
@@ -306,7 +317,7 @@ func (n *node) h2Loop(ctx context.Context) {
 			// A stream does not observe ctx while blocked in Read: closing
 			// it is what enforces the handshake deadline.
 			stop := context.AfterFunc(hctx, func() { link.Close() })
-			s, err := session.Respond(hctx, link, session.RespondConfig{Static: n.key, Authorize: n.authorize})
+			s, err := session.Respond(hctx, link, session.RespondConfig{Static: n.key, Authorize: n.authorize, Pad: n.pad})
 			timedOut := !stop()
 			cancel()
 			if err == nil && timedOut {

@@ -26,6 +26,10 @@ type ClientConfig struct {
 	QueueSize int
 	Now       func() time.Time // default time.Now
 	Rand      io.Reader        // default crypto/rand
+
+	// Pad, if set, enables per-datagram size padding on the send path:
+	// it maps a packet's plaintext length to a target length. nil = off.
+	Pad func(ptLen int) int
 }
 
 func (c *ClientConfig) defaults() {
@@ -115,6 +119,7 @@ func Dial(ctx context.Context, link transport.Link, cfg ClientConfig) (*Session,
 			send: send, recv: recv,
 			link: link, ownsLink: true,
 			timers: cfg.Timers, queue: cfg.QueueSize, now: cfg.Now,
+			pad: cfg.Pad,
 		})
 		go s.linkReadLoop()
 		s.start()

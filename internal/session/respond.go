@@ -25,6 +25,9 @@ type RespondConfig struct {
 	QueueSize    int
 	Now          func() time.Time // default time.Now
 	Rand         io.Reader        // default crypto/rand
+
+	// Pad, if set, enables per-datagram size padding on the send path. nil = off.
+	Pad func(ptLen int) int
 }
 
 var (
@@ -94,6 +97,7 @@ func Respond(ctx context.Context, link transport.Link, cfg RespondConfig) (*Sess
 		send: send, recv: recv,
 		link: link, ownsLink: true,
 		timers: cfg.Timers, queue: cfg.QueueSize, now: cfg.Now,
+		pad: cfg.Pad,
 	})
 	go s.linkReadLoop()
 	s.start()

@@ -680,3 +680,60 @@ func waitFor(t *testing.T, cond func() bool) {
 }
 
 func netPipe() (net.Conn, net.Conn) { return net.Pipe() }
+
+func TestObfsPaddingShapesAllDataPackets(t *testing.T) {
+	const target = 600
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cfg := e.clientCfg()
+	cfg.Pad = func(ptLen int) int { return target } // pad every packet up to target
+	cli, rl := e.dial(t, cfg, nil)
+	srv, err := e.srv.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A tiny frame: without padding its data packet would be a few dozen bytes.
+	if err := cli.Send(ctx, data(1, "hi")); err != nil {
+		t.Fatal(err)
+	}
+	f, err := srv.Recv(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Type != frame.Data || f.StreamID != 1 || string(f.Payload) != "hi" {
+		t.Fatalf("padding not transparent on receive: %+v", f)
+	}
+	pkts := rl.packets(typeData)
+	if len(pkts) == 0 {
+		t.Fatal("no data packet recorded")
+	}
+	// Every data packet (our send, and any keepalive) is padded to exactly
+	// target plaintext + DataOverhead on the wire.
+	want := target + DataOverhead
+	for i, p := range pkts {
+		if len(p) != want {
+			t.Fatalf("data packet %d = %d bytes, want %d (padding to target)", i, len(p), want)
+		}
+	}
+}
+
+func TestNoPadderMeansNoPaddingFrames(t *testing.T) {
+	// Default path (no padder): a small send stays small — strictly less
+	// than a padded packet would be — so the default wire is unchanged.
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, rl := e.dial(t, e.clientCfg(), nil)
+	if _, err := e.srv.Accept(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Send(ctx, data(1, "hi")); err != nil {
+		t.Fatal(err)
+	}
+	pkts := rl.packets(typeData)
+	if len(pkts) == 0 {
+		t.Fatal("no data packet recorded")
+	}
+	if len(pkts[0]) >= 600+DataOverhead {
+		t.Fatalf("unexpected large default packet %d: padding leaked into default path", len(pkts[0]))
+	}
+}

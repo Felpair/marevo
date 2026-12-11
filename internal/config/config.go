@@ -76,6 +76,24 @@ type Peer struct {
 	Address   string `toml:"address"` // tunnel address, e.g. 10.77.0.2
 }
 
+// Obfs configures obfuscation. Empty/disabled means exact passthrough: the
+// wire stays byte-identical to a build without obfs. Modules and Stream are
+// resolved by name against the obfs registry, so a ready-made obfuscator and
+// a self-written one plug in the same way.
+type Obfs struct {
+	ProfileFile  string            `toml:"profile_file"`  // traffic-shape profile; required when pad = true
+	Pad          bool              `toml:"pad"`           // per-datagram size padding
+	Modules      []string          `toml:"modules"`       // datagram ObfsModule names, applied in order
+	Stream       string            `toml:"stream"`        // StreamObfuscator name (stream transports); "" / "none" = passthrough
+	StreamParams map[string]string `toml:"stream_params"` // free-form params for the stream obfuscator
+}
+
+func (o Obfs) validate(e *errs) {
+	if o.Pad && o.ProfileFile == "" {
+		e.add("obfs.pad is on but obfs.profile_file is empty")
+	}
+}
+
 // Node is the configuration of marevo-node.
 type Node struct {
 	Listen         string        `toml:"listen"`
@@ -89,6 +107,7 @@ type Node struct {
 	// its entries are added to Peers.
 	PeersFile string `toml:"peers_file"`
 	Peers     []Peer `toml:"peer"`
+	Obfs      Obfs   `toml:"obfs"`
 }
 
 // Client is the configuration of marevo-client.
@@ -105,6 +124,7 @@ type Client struct {
 	AllowLAN        bool          `toml:"allow_lan"`
 	DNS             []string      `toml:"dns"`
 	Observability   Observability `toml:"observability"`
+	Obfs            Obfs          `toml:"obfs"`
 }
 
 // Defaults; they match the flags of the binaries.
@@ -267,6 +287,7 @@ func (c Node) Validate() (netip.Prefix, []PeerEntry, error) {
 	prefix := c.Tunnel.validate(&e)
 	c.UDP.validate(&e)
 	c.Observability.validate(&e)
+	c.Obfs.validate(&e)
 	for _, p := range c.Egress.BlockTCP {
 		if p < 1 || p > 65535 {
 			e.add("egress.block_tcp: port %d out of range", p)
@@ -433,6 +454,7 @@ func (c Client) Validate() (ClientResolved, error) {
 	r.Prefix = c.Tunnel.validate(&e)
 	c.UDP.validate(&e)
 	c.Observability.validate(&e)
+	c.Obfs.validate(&e)
 	if c.Route != "all" && c.Route != "subnet" {
 		e.add("route must be \"all\" or \"subnet\", got %q", c.Route)
 	}

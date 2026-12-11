@@ -31,6 +31,10 @@ type ServerConfig struct {
 	AcceptQueue int              // default 64
 	Now         func() time.Time // default time.Now
 	Rand        io.Reader        // default crypto/rand
+
+	// Pad, if set, enables per-datagram size padding on every per-client
+	// session's send path. nil = off.
+	Pad func(ptLen int) int
 }
 
 // AllowList returns an Authorize func accepting exactly these keys.
@@ -234,6 +238,7 @@ func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort
 		local: local, remote: clientIndex, peer: peer,
 		send: send, recv: recv, link: link,
 		timers: s.cfg.Timers, queue: s.cfg.QueueSize, now: s.cfg.Now,
+		pad: s.cfg.Pad,
 	})
 	sess.onClose = append(sess.onClose, func() { s.forget(sess) })
 

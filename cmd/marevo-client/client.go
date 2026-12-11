@@ -21,6 +21,7 @@ import (
 	"github.com/Felpair/marevo/internal/keys"
 	"github.com/Felpair/marevo/internal/killswitch"
 	"github.com/Felpair/marevo/internal/metrics"
+	"github.com/Felpair/marevo/internal/obfs/profile"
 	"github.com/Felpair/marevo/internal/session"
 	"github.com/Felpair/marevo/internal/transport"
 	"github.com/Felpair/marevo/internal/tun"
@@ -120,6 +121,14 @@ func run(log *slog.Logger, cfg config.Client) error {
 	go tunToSession(ctx, log, dev, &c.cur, udp.Batch)
 
 	scfg := session.ClientConfig{Static: key, ServerStatic: res.ServerKey[:]}
+	if cfg.Obfs.Pad {
+		prof, perr := profile.Load(cfg.Obfs.ProfileFile)
+		if perr != nil {
+			return fmt.Errorf("obfs profile: %w", perr)
+		}
+		scfg.Pad = prof.SizeFor(profile.C2S).PadTarget
+		log.Info("obfs padding on", "profile", prof.Name, "dir", "c2s")
+	}
 	dial := func() (transport.Link, error) {
 		if cfg.Transport == "h2" {
 			return transport.DialH2(ctx, transport.H2ClientConfig{

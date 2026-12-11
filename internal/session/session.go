@@ -121,6 +121,11 @@ type Session struct {
 	timers   Timers
 	now      func() time.Time
 
+	// pad, if set, maps a packet's plaintext length to a target length to
+	// pad up to (via a PADDING frame, before sealing). nil means no
+	// padding: the send path is byte-identical to a build without obfs.
+	pad func(ptLen int) int
+
 	state    atomic.Int32
 	in       chan []frame.Frame
 	queued   atomic.Int64 // frames waiting in in
@@ -163,6 +168,7 @@ type sessionParams struct {
 	timers        Timers
 	queue         int
 	now           func() time.Time
+	pad           func(ptLen int) int
 }
 
 func newSession(p sessionParams) *Session {
@@ -179,6 +185,7 @@ func newSession(p sessionParams) *Session {
 		ownsLink:    p.ownsLink,
 		timers:      p.timers.withDefaults(),
 		now:         p.now,
+		pad:         p.pad,
 		// Every batch holds at least one frame, so a channel as long as
 		// the frame limit never blocks; the limit itself is enforced by
 		// the queued counter.
@@ -194,6 +201,31 @@ func newSession(p sessionParams) *Session {
 }
 
 func (s *Session) start() { go s.keepaliveLoop() }
+
+// padTo appends a PADDING frame to dst so that a packet whose current
+// plaintext length is curLen reaches the padder's target, clamped to
+// MaxFramesSize so the packet still fits one datagram. It returns dst
+// unchanged when padding is off (the default), when the packet already
+// meets the target, or when the remaining gap is smaller than a frame
+// header (which cannot be expressed). PADDING frames are skipped on
+// receive, so only the wire size changes. Used by both send paths
+// (SendBatch and sendFrames) so single sends and keepalives are shaped too.
+func (s *Session) padTo(dst []byte, curLen int) []byte {
+	if s.pad == nil {
+		return dst
+	}
+	maxPT := s.MaxFramesSize()
+	target := s.pad(curLen)
+	if target > maxPT {
+		target = maxPT
+	}
+	if gap := target - curLen; gap >= frame.HeaderSize {
+		if padded, err := frame.AppendPadding(dst, gap); err == nil {
+			return padded
+		}
+	}
+	return dst
+}
 
 // Accessors.
 
@@ -260,6 +292,7 @@ func (s *Session) sendFrames(ctx context.Context, expectReply bool, frames ...fr
 	if len(pt) > s.MaxFramesSize() {
 		return ErrTooLarge
 	}
+	pt = s.padTo(pt, len(pt))
 	outb := getBuf()
 	defer putBuf(outb)
 	pkt, err := s.seal((*outb)[:0], pt)
@@ -336,6 +369,10 @@ func (s *Session) SendBatch(ctx context.Context, frames []frame.Frame) error {
 			sb.pt = sb.pt[:start]
 			continue
 		}
+		// Optional per-datagram size padding (obfs): extend this packet's
+		// plaintext (the arena tail from start) toward the padder's target.
+		sb.pt = s.padTo(sb.pt, plen)
+		plen = len(sb.pt) - start
 		sb.jobs = append(sb.jobs, sealJob{nonce: first + uint64(i), ptOff: start, ptLen: plen})
 	}
 
