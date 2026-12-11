@@ -98,6 +98,28 @@ func TestPadTargetEmptyIsNoop(t *testing.T) {
 	}
 }
 
+func TestSampleRejected(t *testing.T) {
+	_, err := Decode([]byte(`name="x"` + "\n" + `mode="sample"`))
+	if err == nil {
+		t.Fatal("expected mode=sample to be rejected until implemented, got nil")
+	}
+}
+
+func TestBucketsSorted(t *testing.T) {
+	// Buckets given out of order must come back ascending by UpTo.
+	src := `name="x"` + "\n" +
+		`[[size.c2s.bucket]]` + "\n" + `upto=1360` + "\n" + `weight=0.5` + "\n" +
+		`[[size.c2s.bucket]]` + "\n" + `upto=80` + "\n" + `weight=0.5`
+	p, err := Decode([]byte(src))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	bs := p.SizeFor(C2S).Bucket
+	if len(bs) != 2 || bs[0].UpTo != 80 || bs[1].UpTo != 1360 {
+		t.Fatalf("buckets not sorted ascending: %+v", bs)
+	}
+}
+
 func TestValidate(t *testing.T) {
 	bad := []string{
 		`name="x"` + "\n" + `mode="weird"`,

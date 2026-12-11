@@ -72,6 +72,9 @@ def size_buckets(vals, mtu):
     bounds = []
     for q in SIZE_Q:
         b = min(quantile(vals, q), mtu)
+        # The strict "< mtu" also guards against a duplicate MTU bound:
+        # SIZE_Q includes 1.0, whose quantile clamps to mtu, and mtu is
+        # appended unconditionally below. Do not relax this to "<= mtu".
         if 0 < b < mtu and b not in bounds:
             bounds.append(b)
     bounds.sort()

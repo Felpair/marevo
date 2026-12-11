@@ -58,7 +58,14 @@ a mixed int/float array does not decode cleanly under BurntSushi. Decoding is
 Determinism is on purpose: it keeps the ablation study (Г6) and
 `testbed/netns-e2e.sh` reproducible — any measured delta is attributable to
 the padding rule, not to RNG variance. `mode = "sample"` (draw a target from
-the weights) is reserved for later experiments and is not the default.
+the weights) is reserved for later experiments: it is a valid value but
+`Load`/`Decode` **reject it** until the logic exists, so an ablation can
+never silently run as nearest while labelled "sample".
+
+**Manual profiles:** the top bucket should be `upto = mtu` to act as a
+catch-all. `research/profile.py` always emits one. A hand-written profile
+without it still loads, but any packet larger than its biggest bucket is
+left unpadded (`PadTarget` never shrinks) — so the size tail is not shaped.
 
 Inter-arrival quantiles are consumed by a timing shaper; the padding path
 ignores them. Omit a direction to leave it untouched.

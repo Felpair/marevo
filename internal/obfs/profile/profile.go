@@ -16,6 +16,7 @@ package profile
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/BurntSushi/toml"
 )
@@ -31,7 +32,9 @@ const (
 	// (Г6) and netns-e2e reproducible. This is the v1 default.
 	ModeNearest = "nearest"
 	// ModeSample draws a target from the bucket weights (>= current
-	// size). Stochastic; left for later experiments, not the default.
+	// size). Stochastic; reserved for later experiments. It is a valid
+	// value but Load/Decode reject it until it is implemented, so an
+	// ablation never silently runs as nearest while labelled "sample".
 	ModeSample = "sample"
 )
 
@@ -91,6 +94,9 @@ func Load(path string) (*Profile, error) {
 	if err := p.Validate(); err != nil {
 		return nil, fmt.Errorf("profile %s: %w", path, err)
 	}
+	if err := p.checkSupported(); err != nil {
+		return nil, fmt.Errorf("profile %s: %w", path, err)
+	}
 	return &p, nil
 }
 
@@ -100,16 +106,29 @@ func Decode(data []byte) (*Profile, error) {
 	var p Profile
 	md, err := toml.Decode(string(data), &p)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode: %w", err)
 	}
 	if u := md.Undecoded(); len(u) > 0 {
-		return nil, fmt.Errorf("unknown keys: %v", u)
+		return nil, fmt.Errorf("decode: unknown keys: %v", u)
 	}
 	p.applyDefaults()
 	if err := p.Validate(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode: %w", err)
+	}
+	if err := p.checkSupported(); err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
 	}
 	return &p, nil
+}
+
+// checkSupported rejects a profile whose mode is valid but not yet
+// implemented, so a mislabelled ablation fails loudly instead of running
+// as nearest. Removed for a mode once its logic lands.
+func (p *Profile) checkSupported() error {
+	if p.Mode == ModeSample {
+		return fmt.Errorf("mode %q is not implemented yet (use %q)", ModeSample, ModeNearest)
+	}
+	return nil
 }
 
 func (p *Profile) applyDefaults() {
@@ -119,6 +138,15 @@ func (p *Profile) applyDefaults() {
 	if p.Mode == "" {
 		p.Mode = ModeNearest
 	}
+	// Canonicalize bucket order (ascending by UpTo). PadTarget does not
+	// depend on order, but a sorted list reads better and is what a future
+	// ModeSample will want. Done explicitly, not silently relied upon.
+	sortBuckets(p.Size.C2S.Bucket)
+	sortBuckets(p.Size.S2C.Bucket)
+}
+
+func sortBuckets(bs []Bucket) {
+	sort.SliceStable(bs, func(i, j int) bool { return bs[i].UpTo < bs[j].UpTo })
 }
 
 // Validate checks that the profile is internally consistent and safe to
@@ -167,6 +195,10 @@ func (d SizeDist) validate(where string, mtu int) error {
 	if sum <= 0 {
 		return fmt.Errorf("%s: bucket weights sum to %g, must be > 0", where, sum)
 	}
+	// ModeNearest ignores weights, so sum > 0 is enough here. When
+	// ModeSample lands it must additionally require the weights to be
+	// normalized (|sum-1| <= 1e-6) or normalize them, else the drawn
+	// distribution is skewed; that check belongs with the sample logic.
 	return nil
 }
 
@@ -188,7 +220,6 @@ func (d IATDist) validate(where string) error {
 // should be padded up to, under ModeNearest: the smallest bucket upper
 // bound >= n. Padding never shrinks a packet, so if n already exceeds
 // every bucket (or the distribution is empty), n is returned unchanged.
-// The result is clamped to the profile MTU.
 func (d SizeDist) PadTarget(n int) int {
 	best := -1
 	for _, b := range d.Bucket {
