@@ -1,0 +1,48 @@
+# Example traffic-shape profile.
+#
+# A profile describes the packet-size and inter-arrival shape of a cover
+# service. Obfuscation modules read it as their target. It is pure data:
+# point a padding/shaper module at a different file to imitate a different
+# service. Generate one from a real capture with research/profile.py.
+
+name = "nextcloud-webdav"   # free-form label, shown in logs
+mtu  = 1360                 # must match the tunnel MTU; bucket bounds <= this
+mode = "nearest"            # "nearest" (deterministic, default) or "sample"
+
+# --- packet-size distribution -------------------------------------------
+# Each bucket is an upper bound (bytes) with a weight. Under "nearest" a
+# packet is padded up to the smallest upto >= its current size. Weights are
+# used only under "sample". Padding never shrinks a packet.
+
+# client -> node
+[[size.c2s.bucket]]
+upto = 80
+weight = 0.4
+[[size.c2s.bucket]]
+upto = 576
+weight = 0.2
+[[size.c2s.bucket]]
+upto = 1360
+weight = 0.4
+
+# node -> client
+[[size.s2c.bucket]]
+upto = 80
+weight = 0.1
+[[size.s2c.bucket]]
+upto = 600
+weight = 0.1
+[[size.s2c.bucket]]
+upto = 1360
+weight = 0.8
+
+# --- inter-arrival distribution -----------------------------------------
+# Empirical quantiles in milliseconds, ascending. Consumed by a timing
+# shaper; the padding path ignores these. Omit a direction to leave its
+# timing untouched.
+
+[iat.c2s]
+quantiles_ms = [0.2, 1.0, 4.0, 12.0, 40.0]
+
+[iat.s2c]
+quantiles_ms = [0.1, 0.5, 2.0, 8.0]
