@@ -121,7 +121,8 @@ var (
 // needs keys/cert reads Params.
 type Options struct {
 	Profile *profile.Profile  // for profile-driven modules (shaper, cover)
-	Params  map[string]string // free-form params for stream obfuscators
+	Dir     profile.Dir       // this side's send direction: C2S on the client, S2C on the node
+	Params  map[string]string // free-form params (module- or stream-specific)
 }
 
 // ModuleFactory builds a datagram ObfsModule from Options. It should return

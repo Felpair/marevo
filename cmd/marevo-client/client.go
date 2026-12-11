@@ -21,6 +21,8 @@ import (
 	"github.com/Felpair/marevo/internal/keys"
 	"github.com/Felpair/marevo/internal/killswitch"
 	"github.com/Felpair/marevo/internal/metrics"
+	"github.com/Felpair/marevo/internal/obfs"
+	_ "github.com/Felpair/marevo/internal/obfs/builtin"
 	"github.com/Felpair/marevo/internal/obfs/profile"
 	"github.com/Felpair/marevo/internal/session"
 	"github.com/Felpair/marevo/internal/transport"
@@ -121,20 +123,35 @@ func run(log *slog.Logger, cfg config.Client) error {
 	go tunToSession(ctx, log, dev, &c.cur, udp.Batch)
 
 	scfg := session.ClientConfig{Static: key, ServerStatic: res.ServerKey[:]}
-	if cfg.Obfs.Pad {
-		prof, perr := profile.Load(cfg.Obfs.ProfileFile)
+	var prof *profile.Profile
+	if cfg.Obfs.ProfileFile != "" {
+		p, perr := profile.Load(cfg.Obfs.ProfileFile)
 		if perr != nil {
 			return fmt.Errorf("obfs profile: %w", perr)
 		}
+		prof = p
+	}
+	if cfg.Obfs.Pad {
 		scfg.Pad = prof.SizeFor(profile.C2S).PadTarget
 		log.Info("obfs padding on", "profile", prof.Name, "dir", "c2s")
 	}
+	mods, merr := obfs.Modules(cfg.Obfs.Modules, obfs.Options{Profile: prof, Dir: profile.C2S, Params: cfg.Obfs.Params})
+	if merr != nil {
+		return fmt.Errorf("obfs modules: %w", merr)
+	}
+	if len(mods) > 0 {
+		log.Info("obfs modules on", "modules", cfg.Obfs.Modules, "dir", "c2s")
+	}
 	dial := func() (transport.Link, error) {
 		if cfg.Transport == "h2" {
-			return transport.DialH2(ctx, transport.H2ClientConfig{
+			link, err := transport.DialH2(ctx, transport.H2ClientConfig{
 				URL: res.H2URL.String(), TLS: h2tls, ServerKey: res.ServerKey[:],
 				CookieName: cfg.H2.CookieName, DialAddr: nodeAddr.String(),
 			})
+			if err != nil {
+				return nil, err
+			}
+			return obfs.Chain(link, mods...), nil
 		}
 		link, err := transport.DialUDP(nodeAddr.String(), transport.DatagramLinkConfig{UDP: &udp})
 		if err != nil {
@@ -145,7 +162,7 @@ func run(log *slog.Logger, cfg config.Client) error {
 			c.udpOpts.Store(&o)
 			log.Info("udp", "options", o.String())
 		}
-		return link, nil
+		return obfs.Chain(link, mods...), nil
 	}
 	backoff := time.Second
 	for ctx.Err() == nil {

@@ -84,6 +84,7 @@ type Obfs struct {
 	ProfileFile  string            `toml:"profile_file"`  // traffic-shape profile; required when pad = true
 	Pad          bool              `toml:"pad"`           // per-datagram size padding
 	Modules      []string          `toml:"modules"`       // datagram ObfsModule names, applied in order
+	Params       map[string]string `toml:"params"`        // free-form params for the datagram modules
 	Stream       string            `toml:"stream"`        // StreamObfuscator name (stream transports); "" / "none" = passthrough
 	StreamParams map[string]string `toml:"stream_params"` // free-form params for the stream obfuscator
 }
@@ -91,6 +92,9 @@ type Obfs struct {
 func (o Obfs) validate(e *errs) {
 	if o.Pad && o.ProfileFile == "" {
 		e.add("obfs.pad is on but obfs.profile_file is empty")
+	}
+	if len(o.Modules) > 0 && o.ProfileFile == "" {
+		e.add("obfs.modules set but obfs.profile_file is empty (the built-in modules are profile-driven)")
 	}
 }
 

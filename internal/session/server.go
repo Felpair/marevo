@@ -35,6 +35,11 @@ type ServerConfig struct {
 	// Pad, if set, enables per-datagram size padding on every per-client
 	// session's send path. nil = off.
 	Pad func(ptLen int) int
+
+	// WrapLink, if set, wraps each per-client datagram Link before the
+	// session uses it — the obfs module chain (shaper, cover) hooks in
+	// here. nil = identity (default path, no wrapping).
+	WrapLink func(transport.Link) transport.Link
 }
 
 // AllowList returns an Authorize func accepting exactly these keys.
@@ -229,10 +234,14 @@ func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort
 		s.releaseIndex(local)
 		return
 	}
-	link, err := transport.NewDatagramLink(s.conn, from, transport.DatagramLinkConfig{MTU: s.cfg.MTU})
+	dl, err := transport.NewDatagramLink(s.conn, from, transport.DatagramLinkConfig{MTU: s.cfg.MTU})
 	if err != nil {
 		s.releaseIndex(local)
 		return
+	}
+	var link transport.Link = dl
+	if s.cfg.WrapLink != nil {
+		link = s.cfg.WrapLink(link)
 	}
 	sess := newSession(sessionParams{
 		local: local, remote: clientIndex, peer: peer,

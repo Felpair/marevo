@@ -25,6 +25,8 @@ import (
 	"github.com/Felpair/marevo/internal/frame"
 	"github.com/Felpair/marevo/internal/keys"
 	"github.com/Felpair/marevo/internal/metrics"
+	"github.com/Felpair/marevo/internal/obfs"
+	_ "github.com/Felpair/marevo/internal/obfs/builtin"
 	"github.com/Felpair/marevo/internal/obfs/profile"
 	"github.com/Felpair/marevo/internal/session"
 	"github.com/Felpair/marevo/internal/transport"
@@ -56,7 +58,8 @@ type node struct {
 	conn   *transport.UDPConn  // nil when UDP is off
 	h2     *transport.H2Server // nil when HTTP/2 is off
 	dev    tun.Device
-	pad    func(ptLen int) int // obfs size padding for node->client; nil = off
+	pad    func(ptLen int) int                 // obfs size padding for node->client; nil = off
+	wrap   func(transport.Link) transport.Link // obfs module chain for node->client links; nil = off
 
 	reloadOK, reloadFailed atomic.Uint64
 	h2OK, h2Failed         atomic.Uint64
@@ -112,13 +115,23 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 		log.Info("egress enabled", "wan", e.WAN(), "blocked_tcp", ports, "client_to_client", ex.ClientToClient)
 	}
 
-	if cfg.Obfs.Pad {
-		prof, perr := profile.Load(cfg.Obfs.ProfileFile)
+	var prof *profile.Profile
+	if cfg.Obfs.ProfileFile != "" {
+		p, perr := profile.Load(cfg.Obfs.ProfileFile)
 		if perr != nil {
 			return fmt.Errorf("obfs profile: %w", perr)
 		}
+		prof = p
+	}
+	if cfg.Obfs.Pad {
 		n.pad = prof.SizeFor(profile.S2C).PadTarget
 		log.Info("obfs padding on", "profile", prof.Name, "dir", "s2c")
+	}
+	if mods, merr := obfs.Modules(cfg.Obfs.Modules, obfs.Options{Profile: prof, Dir: profile.S2C, Params: cfg.Obfs.Params}); merr != nil {
+		return fmt.Errorf("obfs modules: %w", merr)
+	} else if len(mods) > 0 {
+		n.wrap = func(l transport.Link) transport.Link { return obfs.Chain(l, mods...) }
+		log.Info("obfs modules on", "modules", cfg.Obfs.Modules, "dir", "s2c")
 	}
 
 	udp := transport.UDPOptions{Batch: cfg.UDP.Batch, GSO: cfg.UDP.GSO, GRO: cfg.UDP.GRO}
@@ -126,7 +139,7 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 		if n.conn, err = transport.ListenUDPWith(cfg.Listen, udp); err != nil {
 			return err
 		}
-		n.srv, err = session.NewServer(n.conn, session.ServerConfig{Static: key, Authorize: n.authorize, Pad: n.pad})
+		n.srv, err = session.NewServer(n.conn, session.ServerConfig{Static: key, Authorize: n.authorize, Pad: n.pad, WrapLink: n.wrap})
 		if err != nil {
 			return err
 		}
@@ -312,7 +325,10 @@ func (n *node) h2Loop(ctx context.Context) {
 			return
 		}
 		go func() {
-			link := transport.NewStreamLink(rwc)
+			var link transport.Link = transport.NewStreamLink(rwc)
+			if n.wrap != nil {
+				link = n.wrap(link)
+			}
 			hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			// A stream does not observe ctx while blocked in Read: closing
 			// it is what enforces the handshake deadline.
