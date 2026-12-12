@@ -14,9 +14,13 @@
 # that IPv6 cannot leak.
 #
 #   sudo ./testbed/netns-e2e.sh [BIN_DIR]
+#   sudo OBFS=1 ./testbed/netns-e2e.sh [BIN_DIR]   # + shaper/padding check
 #
 # BIN_DIR holds marevo-node, marevo-client, marevo-ctl (default: ./bin).
 # Needs: iproute2, iputils-ping, nftables, curl, python3.
+# With OBFS=1 a final step restarts both ends with the shaper and
+# per-datagram padding on (deterministic, seed=1) and checks the tunnel
+# still carries traffic correctly; the earlier steps run without obfs.
 set -euo pipefail
 
 BIN=$(realpath "${1:-./bin}")
@@ -97,12 +101,22 @@ NODE_PUB=$("$BIN/marevo-ctl" genkey -out "$WORK/node.key")
 CLI_PUB=$("$BIN/marevo-ctl" genkey -out "$WORK/client.key")
 echo "$CLI_PUB 10.77.0.2 test-client" > "$WORK/peers.txt"
 
+# Obfuscation is off by default. OBFS=1 adds a final step that restarts
+# node and client with the shaper + per-datagram padding on (seed=1,
+# deterministic) and checks the tunnel still works; the steps before it
+# run without obfs, so one OBFS=1 run proves both the default path and the
+# obfs path. obfs_arg appends "-config obfs.toml" (a file holding only the
+# [obfs] section) to the flag-based launches when USE_OBFS=1; flags still
+# supply everything else, and [obfs] has no flag, so nothing else changes.
+OBFS=${OBFS:-0}
+obfs_arg() { (( ${USE_OBFS:-0} )) && printf -- '-config %s' "$WORK/obfs.toml"; }
+
 # Background jobs use `ip netns exec` directly: backgrounding a shell
 # function would make $! the PID of a subshell, and kill would miss the
 # real process.
 start_node() {
   ip netns exec "$NODE_NS" "$BIN/marevo-node" -listen ":$PORT" -key "$WORK/node.key" \
-    -peers "$WORK/peers.txt" -addr 10.77.0.1/24 -metrics 127.0.0.1:9100 >>"$WORK/node.log" 2>&1 &
+    -peers "$WORK/peers.txt" -addr 10.77.0.1/24 -metrics 127.0.0.1:9100 $(obfs_arg) >>"$WORK/node.log" 2>&1 &
   NODE_PID=$!
 }
 # The same node, described by a TOML file instead of flags.
@@ -125,7 +139,7 @@ metric() { # name [label-filter] -> value of the first matching line
 connects() { grep -c 'msg=connected' "$WORK/client.log" || true; }
 start_client() {
   ip netns exec "$CLI_NS" "$BIN/marevo-client" -server "192.168.100.1:$PORT" -server-key "$NODE_PUB" \
-    -key "$WORK/client.key" -addr 10.77.0.2/24 >>"$WORK/client.log" 2>&1 &
+    -key "$WORK/client.key" -addr 10.77.0.2/24 $(obfs_arg) >>"$WORK/client.log" 2>&1 &
   CLI_PID=$!
 }
 wait_ping() { # target tries
@@ -248,6 +262,50 @@ echo "after crash: direct path exists, but traffic is rejected"
 ip netns exec "$CLI_NS" "$BIN/marevo-client" -cleanup >>"$WORK/client.log" 2>&1 || fail "cleanup failed"
 in_cli ping -c 1 -W 2 "$INET" >/dev/null || fail "still blocked after -cleanup"
 echo "-cleanup restores direct access"
+
+if (( OBFS )); then
+  step "obfs: shaper + per-datagram padding on, tunnel stays correct"
+  # A profile that pads every packet to the MTU (visible) and spaces writes
+  # by 1-25 ms. seed=1 makes the shaper's delays reproducible (ablation Г6).
+  cat > "$WORK/profile.toml" <<'PROF'
+name = "netns-test"
+mtu  = 1360
+mode = "nearest"
+[[size.c2s.bucket]]
+upto = 1360
+weight = 1.0
+[[size.s2c.bucket]]
+upto = 1360
+weight = 1.0
+[iat.c2s]
+quantiles_ms = [1.0, 3.0, 6.0, 12.0, 25.0]
+[iat.s2c]
+quantiles_ms = [1.0, 3.0, 6.0, 12.0, 25.0]
+PROF
+  cat > "$WORK/obfs.toml" <<CFG
+[obfs]
+profile_file = "$WORK/profile.toml"
+pad = true
+modules = ["shaper"]
+[obfs.params]
+max_delay_ms = "50"
+seed = "1"
+CFG
+  USE_OBFS=1
+  kill "$NODE_PID" 2>/dev/null; wait "$NODE_PID" 2>/dev/null || true
+  start_node
+  sleep 0.5
+  start_client
+  wait_ping 10.77.0.1 60 || fail "obfs: no tunnel"
+  in_cli ping -c 3 -i 0.2 "$INET" || fail "obfs: no internet through the tunnel"
+  in_cli curl -sS --max-time 30 -o "$WORK/got-obfs" "http://$INET:8080/blob" || fail "obfs: download failed"
+  [[ "$(sha256sum "$WORK/got-obfs" | cut -d' ' -f1)" == "$WANT_SUM" ]] || fail "obfs: checksum mismatch"
+  for side in node client; do
+    grep -q 'msg="obfs padding on"' "$WORK/$side.log" || fail "obfs: $side did not enable padding"
+    grep -q 'msg="obfs modules on"' "$WORK/$side.log" || fail "obfs: $side did not enable the shaper"
+  done
+  echo "obfs active on both sides; tunnel + NAT + 2 MB download still correct (seed=1)"
+fi
 
 step "logs"
 echo "--- node.log";   cat "$WORK/node.log"
