@@ -54,15 +54,18 @@ type node struct {
 	key    crypto.KeyPair
 	peers  atomic.Pointer[peerTable]
 	router router
-	srv    *session.Server     // nil when UDP is off
-	conn   *transport.UDPConn  // nil when UDP is off
-	h2     *transport.H2Server // nil when HTTP/2 is off
+	srv    *session.Server            // nil when UDP is off
+	conn   *transport.UDPConn         // nil when UDP is off
+	h2     *transport.H2Server        // nil when HTTP/2 is off
+	stream *transport.TCPStreamServer // nil when the stream transport is off
 	dev    tun.Device
 	pad    func(ptLen int) int                 // obfs size padding for node->client; nil = off
 	wrap   func(transport.Link) transport.Link // obfs module chain for node->client links; nil = off
+	sobf   obfs.StreamObfuscator               // stream-transport obfuscator; set when stream is on
 
 	reloadOK, reloadFailed atomic.Uint64
 	h2OK, h2Failed         atomic.Uint64
+	streamOK, streamFailed atomic.Uint64
 }
 
 func (n *node) authorize(k session.PeerKey) bool {
@@ -156,6 +159,18 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 		}
 		log.Info("h2 listening", "addr", n.h2.Addr(), "path", orDefault(cfg.H2.Path, transport.DefaultH2Path), "cover", cover)
 	}
+	if cfg.Stream.Listen != "" {
+		so, serr := obfs.Stream(cfg.Obfs.Stream, obfs.Options{Profile: prof, Dir: profile.S2C, Params: cfg.Obfs.StreamParams})
+		if serr != nil {
+			return fmt.Errorf("obfs stream: %w", serr)
+		}
+		n.sobf = so
+		if n.stream, err = transport.ListenTCPStream(cfg.Stream.Listen); err != nil {
+			return fmt.Errorf("stream: %w", err)
+		}
+		defer n.stream.Close()
+		log.Info("stream listening", "addr", n.stream.Addr(), "obfuscator", so.Name())
+	}
 
 	if err := metrics.Serve(log, cfg.Observability.MetricsListen, n.registry(udp)); err != nil {
 		return fmt.Errorf("metrics: %w", err)
@@ -177,6 +192,9 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 	if n.h2 != nil {
 		attrs = append(attrs, "h2_listen", n.h2.Addr())
 	}
+	if n.stream != nil {
+		attrs = append(attrs, "stream_listen", n.stream.Addr())
+	}
 	log.Info("node started", attrs...)
 
 	errc := make(chan error, 3)
@@ -187,6 +205,9 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 	}
 	if n.h2 != nil {
 		go n.h2Loop(ctx)
+	}
+	if n.stream != nil {
+		go n.streamLoop(ctx)
 	}
 
 	for {
@@ -352,6 +373,54 @@ func (n *node) h2Loop(ctx context.Context) {
 	}
 }
 
+// streamLoop accepts plain-TCP stream connections; each runs the
+// connection-level obfuscator handshake (if any) and then its own Noise
+// handshake in its own goroutine, so a slow or silent client cannot hold up
+// the others.
+func (n *node) streamLoop(ctx context.Context) {
+	for {
+		conn, addr, err := n.stream.Accept(ctx)
+		if err != nil {
+			return
+		}
+		go func() {
+			// Bound the obfuscator handshake with a deadline on the raw conn
+			// (a blocked Read does not observe ctx). Passthrough returns at
+			// once, so the deadline is harmless there.
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			wc, werr := n.sobf.Server(ctx, conn)
+			if werr != nil {
+				n.streamFailed.Add(1)
+				conn.Close()
+				n.log.Debug("stream obfs handshake failed", "from", addr, "err", werr)
+				return
+			}
+			_ = conn.SetDeadline(time.Time{}) // cleared; the Noise handshake has its own deadline
+			var link transport.Link = transport.NewStreamLink(wc)
+			if n.wrap != nil {
+				link = n.wrap(link)
+			}
+			hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			stop := context.AfterFunc(hctx, func() { link.Close() })
+			s, err := session.Respond(hctx, link, session.RespondConfig{Static: n.key, Authorize: n.authorize, Pad: n.pad})
+			timedOut := !stop()
+			cancel()
+			if err == nil && timedOut {
+				s.Close()
+				err = context.DeadlineExceeded
+			}
+			if err != nil {
+				n.streamFailed.Add(1)
+				link.Close()
+				n.log.Debug("stream handshake failed", "from", addr, "err", err)
+				return
+			}
+			n.streamOK.Add(1)
+			n.attach(ctx, s, "stream")
+		}()
+	}
+}
+
 // listenH2 loads the certificate and starts the HTTP/2 listener with the
 // operator's cover site behind it.
 func listenH2(c config.NodeH2, key crypto.KeyPair) (*transport.H2Server, error) {
@@ -484,6 +553,10 @@ func (n *node) registry(udp transport.UDPOptions) *metrics.Registry {
 		e(float64(n.h2OK.Load()), "result", "ok")
 		e(float64(n.h2Failed.Load()), "result", "error")
 	})
+	r.CounterVec("marevo_stream_handshakes_total", "Handshakes over the TCP stream transport by result.", func(e metrics.Emit) {
+		e(float64(n.streamOK.Load()), "result", "ok")
+		e(float64(n.streamFailed.Load()), "result", "error")
+	})
 	r.CounterVec("marevo_handshakes_total", "UDP handshakes by result; rejected ones get no answer.", func(e metrics.Emit) {
 		var st session.ServerStats
 		if n.srv != nil {
@@ -506,7 +579,7 @@ func (n *node) registry(udp transport.UDPOptions) *metrics.Registry {
 		e(float64(n.reloadOK.Load()), "result", "ok")
 		e(float64(n.reloadFailed.Load()), "result", "error")
 	})
-	r.GaugeVec("marevo_peer_connected", "1 if the client is connected; transport is udp, h2 or none.", func(e metrics.Emit) {
+	r.GaugeVec("marevo_peer_connected", "1 if the client is connected; transport is udp, h2, stream or none.", func(e metrics.Emit) {
 		via := map[netip.Addr]string{}
 		for _, rt := range n.router.snapshot() {
 			via[rt.peer.IP] = rt.via

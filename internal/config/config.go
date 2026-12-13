@@ -62,6 +62,13 @@ type NodeH2 struct {
 	Cover string `toml:"cover"`
 }
 
+// NodeStream is the node's plain-TCP stream listener. Empty Listen: off.
+// The connection-level obfuscator (obfs4, …) is selected by [obfs].stream;
+// with none it is plain TCP carrying the Noise session.
+type NodeStream struct {
+	Listen string `toml:"listen"` // e.g. ":8443"
+}
+
 // ClientH2 is the client side of the HTTP/2 transport.
 type ClientH2 struct {
 	URL        string `toml:"url"`         // https://host[:port]/path
@@ -122,6 +129,7 @@ type Node struct {
 	Egress         Egress        `toml:"egress"`
 	Observability  Observability `toml:"observability"`
 	H2             NodeH2        `toml:"h2"`
+	Stream         NodeStream    `toml:"stream"`
 	// PeersFile is an optional file in the old "<key> <ip> [name]" format;
 	// its entries are added to Peers.
 	PeersFile string `toml:"peers_file"`
@@ -131,7 +139,7 @@ type Node struct {
 
 // Client is the configuration of marevo-client.
 type Client struct {
-	Transport       string        `toml:"transport"` // udp | h2
+	Transport       string        `toml:"transport"` // udp | h2 | stream
 	H2              ClientH2      `toml:"h2"`
 	Server          string        `toml:"server"`
 	ServerPublicKey string        `toml:"server_public_key"`
@@ -443,7 +451,7 @@ func (c Client) Validate() (ClientResolved, error) {
 	var r ClientResolved
 	var err error
 	switch c.Transport {
-	case "udp":
+	case "udp", "stream":
 		if r.Server, err = netip.ParseAddrPort(c.Server); err != nil {
 			e.add("server must be IP:port, got %q", c.Server)
 		}
@@ -462,7 +470,7 @@ func (c Client) Validate() (ClientResolved, error) {
 			r.H2Port = uint16(n)
 		}
 	default:
-		e.add("transport must be \"udp\" or \"h2\", got %q", c.Transport)
+		e.add("transport must be \"udp\", \"h2\" or \"stream\", got %q", c.Transport)
 	}
 	if r.ServerKey, err = keys.Decode(c.ServerPublicKey); err != nil {
 		e.add("server_public_key: %v", err)

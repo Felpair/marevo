@@ -142,6 +142,15 @@ func run(log *slog.Logger, cfg config.Client) error {
 	if len(mods) > 0 {
 		log.Info("obfs modules on", "modules", cfg.Obfs.Modules, "dir", "c2s")
 	}
+	var streamObf obfs.StreamObfuscator
+	if cfg.Transport == "stream" {
+		so, serr := obfs.Stream(cfg.Obfs.Stream, obfs.Options{Profile: prof, Dir: profile.C2S, Params: cfg.Obfs.StreamParams})
+		if serr != nil {
+			return fmt.Errorf("obfs stream: %w", serr)
+		}
+		streamObf = so
+		log.Info("stream transport", "obfuscator", streamObf.Name())
+	}
 	dial := func() (transport.Link, error) {
 		if cfg.Transport == "h2" {
 			link, err := transport.DialH2(ctx, transport.H2ClientConfig{
@@ -152,6 +161,18 @@ func run(log *slog.Logger, cfg config.Client) error {
 				return nil, err
 			}
 			return obfs.Chain(link, mods...), nil
+		}
+		if cfg.Transport == "stream" {
+			conn, err := transport.DialTCPStream(ctx, nodeAddr.String())
+			if err != nil {
+				return nil, err
+			}
+			wc, err := streamObf.Client(ctx, conn, nodeAddr.String())
+			if err != nil {
+				conn.Close()
+				return nil, err
+			}
+			return obfs.Chain(transport.NewStreamLink(wc), mods...), nil
 		}
 		link, err := transport.DialUDP(nodeAddr.String(), transport.DatagramLinkConfig{UDP: &udp})
 		if err != nil {

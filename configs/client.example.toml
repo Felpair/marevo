@@ -1,9 +1,9 @@
 # Marevo client. Shown values are the defaults; keys marked "required"
 # must be set. Command-line flags override this file.
 
-transport = "udp"      # udp or h2
+transport = "udp"      # udp, h2 or stream (stream = plain TCP, obfs4 via [obfs].stream)
 
-server = "203.0.113.10:51820"                                    # required for udp
+server = "203.0.113.10:51820"                                    # required for udp and stream (IP:port)
 server_public_key = "qzoVpluLJN16ffJku6SN/FGemfYJ6Y5WRMbvN6/0Jno="  # required
 private_key_file = "client.key"
 

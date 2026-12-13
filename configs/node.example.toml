@@ -36,6 +36,10 @@ path = "/"                  # tunnel path
 cookie_name = "sid"
 cover = ""                  # your site, e.g. "http://127.0.0.1:8080"; empty = 404
 
+# Plain-TCP stream transport (carries obfs4 via [obfs].stream). Empty: off.
+[stream]
+listen = ""                 # e.g. ":8443"
+
 # One section per client (required: at least one).
 # Obfuscation (optional). Omit this whole section for the default,
 # byte-identical behaviour. profile_file is required when pad = true or
