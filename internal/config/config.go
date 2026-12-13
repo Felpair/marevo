@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -95,6 +96,20 @@ func (o Obfs) validate(e *errs) {
 	}
 	if len(o.Modules) > 0 && o.ProfileFile == "" {
 		e.add("obfs.modules set but obfs.profile_file is empty (the built-in modules are profile-driven)")
+	}
+	// Catch malformed datagram-module params early with a clear message. The
+	// semantic upper bound on max_delay_ms (relative to the session keepalive)
+	// is enforced in the shaper's NewTemplate: the config layer does not carry
+	// the session timers, so here we only check well-formedness.
+	if v, ok := o.Params["max_delay_ms"]; ok && v != "" {
+		if n, err := strconv.Atoi(v); err != nil || n < 0 {
+			e.add("obfs.params.max_delay_ms must be a non-negative integer, got %q", v)
+		}
+	}
+	if v, ok := o.Params["seed"]; ok && v != "" {
+		if _, err := strconv.ParseUint(v, 10, 64); err != nil {
+			e.add("obfs.params.seed must be a non-negative integer, got %q", v)
+		}
 	}
 }
 

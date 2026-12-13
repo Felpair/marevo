@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Felpair/marevo/internal/obfs"
+	"github.com/Felpair/marevo/internal/obfs/profile"
 	"github.com/Felpair/marevo/internal/obfs/shaper"
 )
 
@@ -31,15 +32,27 @@ func newShaper(o obfs.Options) (obfs.ObfsModule, error) {
 	if o.Profile == nil {
 		return nil, errors.New("shaper: a profile is required (set obfs.profile_file)")
 	}
+	q := o.Profile.IATFor(o.Dir).QuantilesMs
+	if len(q) == 0 {
+		return nil, fmt.Errorf("shaper: profile %q has no iat.%s quantiles; the shaper needs inter-arrival data for the %s send direction",
+			o.Profile.Name, dirName(o.Dir), dirName(o.Dir))
+	}
 	cfg, err := shaperConfig(o.Params)
 	if err != nil {
 		return nil, err
 	}
-	t, err := shaper.NewTemplate(o.Profile.IATFor(o.Dir).QuantilesMs, cfg)
+	t, err := shaper.NewTemplate(q, cfg)
 	if err != nil {
 		return nil, err // explicit: a true nil interface on error, not a typed nil
 	}
 	return t, nil
+}
+
+func dirName(d profile.Dir) string {
+	if d == profile.S2C {
+		return "s2c"
+	}
+	return "c2s"
 }
 
 func shaperConfig(params map[string]string) (shaper.Config, error) {

@@ -33,3 +33,16 @@ gro = true
 [observability]
 metrics_listen = ""
 pprof_listen = ""
+
+# Obfuscation (optional). Omit this whole section for the default,
+# byte-identical behaviour. profile_file is required when pad = true or
+# modules is non-empty; make one with research/profile.py. The same section
+# works on the client and the node — each side shapes its own send direction.
+[obfs]
+profile_file = ""      # traffic-shape profile (internal/obfs/profile)
+pad = false            # per-datagram size padding
+modules = []           # datagram modules, in order, e.g. ["shaper"]
+stream = "none"        # stream-transport obfuscator; "none" = passthrough
+[obfs.params]          # params for the datagram modules
+# max_delay_ms = "50"  # shaper: cap per-write delay in ms (default 100)
+# seed = "1"           # shaper: PRNG seed (default 1; deterministic)

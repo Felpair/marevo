@@ -228,3 +228,23 @@ func TestH2Validation(t *testing.T) {
 		t.Fatal("plain http URL accepted")
 	}
 }
+
+func TestObfsParamsValidation(t *testing.T) {
+	bad := []Obfs{
+		{ProfileFile: "p.toml", Modules: []string{"shaper"}, Params: map[string]string{"max_delay_ms": "fast"}},
+		{ProfileFile: "p.toml", Modules: []string{"shaper"}, Params: map[string]string{"max_delay_ms": "-5"}},
+		{ProfileFile: "p.toml", Modules: []string{"shaper"}, Params: map[string]string{"seed": "x"}},
+	}
+	for i, o := range bad {
+		var e errs
+		o.validate(&e)
+		if len(e) == 0 {
+			t.Errorf("case %d: expected a validation error, got none", i)
+		}
+	}
+	var e errs
+	Obfs{ProfileFile: "p.toml", Modules: []string{"shaper"}, Params: map[string]string{"max_delay_ms": "50", "seed": "1"}}.validate(&e)
+	if len(e) != 0 {
+		t.Errorf("valid params rejected: %v", e)
+	}
+}

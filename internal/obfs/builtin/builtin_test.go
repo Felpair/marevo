@@ -55,3 +55,15 @@ func TestShaperBadParams(t *testing.T) {
 		t.Fatal("bad max_delay_ms must error")
 	}
 }
+
+func TestShaperNoIATForDirection(t *testing.T) {
+	// A profile with size buckets but no IAT quantiles must fail clearly
+	// for the shaped direction, not silently pass.
+	p, err := profile.Decode([]byte("name = \"no-iat\"\n[[size.c2s.bucket]]\nupto = 1360\nweight = 1.0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := obfs.Module("shaper", obfs.Options{Profile: p, Dir: profile.C2S}); err == nil {
+		t.Fatal("shaper with no IAT quantiles for the direction must error")
+	}
+}
