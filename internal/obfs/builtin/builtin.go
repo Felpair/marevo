@@ -14,11 +14,13 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/Felpair/marevo/internal/obfs"
 	"github.com/Felpair/marevo/internal/obfs/profile"
 	"github.com/Felpair/marevo/internal/obfs/shaper"
+	"github.com/Felpair/marevo/internal/transport"
 )
 
 func init() {
@@ -34,8 +36,9 @@ func newShaper(o obfs.Options) (obfs.ObfsModule, error) {
 	}
 	q := o.Profile.IATFor(o.Dir).QuantilesMs
 	if len(q) == 0 {
+		dir := dirName(o.Dir)
 		return nil, fmt.Errorf("shaper: profile %q has no iat.%s quantiles; the shaper needs inter-arrival data for the %s send direction",
-			o.Profile.Name, dirName(o.Dir), dirName(o.Dir))
+			o.Profile.Name, dir, dir)
 	}
 	cfg, err := shaperConfig(o.Params)
 	if err != nil {
@@ -45,7 +48,32 @@ func newShaper(o obfs.Options) (obfs.ObfsModule, error) {
 	if err != nil {
 		return nil, err // explicit: a true nil interface on error, not a typed nil
 	}
+	// The node serves every client link from this one Template. Give each
+	// link its own seed so clients don't all share one IAT rhythm, which
+	// would itself be a fingerprint; the client (one link) uses the template
+	// seed directly and stays deterministic for tests/ablation.
+	if o.Dir == profile.S2C {
+		return &nodeShaper{tmpl: t, base: cfg.Seed}, nil
+	}
 	return t, nil
+}
+
+// nodeShaper decorrelates the per-client links that share one Template on
+// the node: each Wrap gets base + a per-link counter as its seed. A counter
+// (not a session index) keeps this independent of the Link hook signature,
+// so it works for both UDP (WrapLink per client) and h2 links. seed is
+// never 0 here (counter starts at 1), so it never collapses to the template
+// seed.
+type nodeShaper struct {
+	tmpl *shaper.Template
+	base uint64
+	n    atomic.Uint64
+}
+
+func (*nodeShaper) Name() string { return "shaper" }
+
+func (s *nodeShaper) Wrap(next transport.Link) transport.Link {
+	return s.tmpl.WrapWithSeed(next, s.base+s.n.Add(1))
 }
 
 func dirName(d profile.Dir) string {

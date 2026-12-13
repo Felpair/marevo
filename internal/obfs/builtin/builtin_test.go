@@ -5,6 +5,7 @@ import (
 
 	"github.com/Felpair/marevo/internal/obfs"
 	"github.com/Felpair/marevo/internal/obfs/profile"
+	"github.com/Felpair/marevo/internal/obfs/shaper"
 )
 
 const prof = `
@@ -65,5 +66,26 @@ func TestShaperNoIATForDirection(t *testing.T) {
 	}
 	if _, err := obfs.Module("shaper", obfs.Options{Profile: p, Dir: profile.C2S}); err == nil {
 		t.Fatal("shaper with no IAT quantiles for the direction must error")
+	}
+}
+
+func TestNodeUsesPerLinkSeedClientUsesTemplate(t *testing.T) {
+	p, err := profile.Decode([]byte(prof))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeMod, err := obfs.Module("shaper", obfs.Options{Profile: p, Dir: profile.S2C})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := nodeMod.(*nodeShaper); !ok {
+		t.Fatalf("node (S2C) must use per-link seeding, got %T", nodeMod)
+	}
+	cliMod, err := obfs.Module("shaper", obfs.Options{Profile: p, Dir: profile.C2S})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cliMod.(*shaper.Template); !ok {
+		t.Fatalf("client (C2S) must use the Template directly, got %T", cliMod)
 	}
 }

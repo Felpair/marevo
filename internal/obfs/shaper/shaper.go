@@ -29,6 +29,15 @@ import (
 // dominate the actual timing.
 const DefaultMaxDelay = 100 * time.Millisecond
 
+// MaxDelayLimit is the hard upper bound NewTemplate enforces on
+// Config.MaxDelay, independent of what config.validate allows. The session
+// probes with PING every second once a link falls silent and closes after
+// 10s of silence; a per-write sleep of up to half a probe interval (500ms)
+// leaves both the write deadline and the probe cadence intact.
+// config.validate may be stricter if it knows the actual timers, but cannot
+// be looser: anything above this bound is rejected at construction time.
+const MaxDelayLimit = 500 * time.Millisecond
+
 // Config configures a shaper.
 type Config struct {
 	// MaxDelay caps the delay inserted before any single write. Zero
@@ -63,6 +72,9 @@ func NewTemplate(quantilesMS []float64, cfg Config) (*Template, error) {
 	if cfg.MaxDelay == 0 {
 		cfg.MaxDelay = DefaultMaxDelay
 	}
+	if cfg.MaxDelay > MaxDelayLimit {
+		return nil, fmt.Errorf("shaper: MaxDelay %v exceeds hard limit %v", cfg.MaxDelay, MaxDelayLimit)
+	}
 	seed := cfg.Seed
 	if seed == 0 {
 		seed = 1
@@ -77,14 +89,30 @@ func NewTemplate(quantilesMS []float64, cfg Config) (*Template, error) {
 // Name implements obfs.ObfsModule.
 func (*Template) Name() string { return "shaper" }
 
-// Wrap implements obfs.ObfsModule. The returned link must not fail: the
+// Wrap implements obfs.ObfsModule. It uses the template seed, which is
+// right for the client (one link, one sequence) and for tests/ablation
+// where reproducibility is the point. The returned link must not fail: the
 // configuration was already validated by NewTemplate.
 func (t *Template) Wrap(next transport.Link) transport.Link {
+	return t.WrapWithSeed(next, 0)
+}
+
+// WrapWithSeed is Wrap with an explicit per-link seed. The node should use
+// it to decorrelate clients that share one Template: identical seeds give
+// every client on the node the same IAT rhythm, which is itself a
+// fingerprint. Mix in a per-client value (index, remote-address hash) and
+// keep the template seed as the base. seed == 0 means "use the template
+// seed", so Wrap(next) and WrapWithSeed(next, 0) are equivalent. The
+// template is immutable; WrapWithSeed is safe for concurrent use.
+func (t *Template) WrapWithSeed(next transport.Link, seed uint64) transport.Link {
+	if seed == 0 {
+		seed = t.seed
+	}
 	return &shaper{
 		next:      next,
 		quantiles: t.quantiles,
 		maxDelay:  t.maxDelay,
-		rng:       rand.New(rand.NewSource(int64(t.seed))),
+		rng:       rand.New(rand.NewSource(int64(seed))),
 		now:       time.Now,
 		sleep:     sleepContext,
 	}

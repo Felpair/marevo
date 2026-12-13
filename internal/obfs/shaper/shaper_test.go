@@ -196,7 +196,7 @@ func TestSeedDeterministic(t *testing.T) {
 	run := func() []time.Duration {
 		clock := newFakeClock()
 		s := newShaperWithClock(t,
-			[]float64{0.2, 1, 4, 12, 40}, Config{Seed: 42, MaxDelay: time.Second}, clock)
+			[]float64{0.2, 1, 4, 12, 40}, Config{Seed: 42, MaxDelay: MaxDelayLimit}, clock)
 		var sleeps []time.Duration
 		var prev time.Duration
 		for i := 0; i < 20; i++ {
@@ -210,6 +210,84 @@ func TestSeedDeterministic(t *testing.T) {
 	for i := range a {
 		if a[i] != b[i] {
 			t.Fatalf("i=%d: %v != %v", i, a[i], b[i])
+		}
+	}
+}
+
+func TestMaxDelayLimitRejected(t *testing.T) {
+	_, err := NewTemplate([]float64{1}, Config{MaxDelay: MaxDelayLimit + time.Millisecond})
+	if err == nil {
+		t.Fatal("want error for MaxDelay > MaxDelayLimit, got nil")
+	}
+}
+
+func TestMaxDelayAtLimitAccepted(t *testing.T) {
+	if _, err := NewTemplate([]float64{1}, Config{MaxDelay: MaxDelayLimit}); err != nil {
+		t.Fatalf("MaxDelay = MaxDelayLimit should be accepted: %v", err)
+	}
+}
+
+func TestWrapWithSeedDeterministic(t *testing.T) {
+	tmpl, err := NewTemplate([]float64{0.2, 1, 4, 12, 40}, Config{MaxDelay: MaxDelayLimit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq := func(seed uint64) []time.Duration {
+		s := tmpl.WrapWithSeed(&stubLink{}, seed).(*shaper)
+		q := make([]time.Duration, 64)
+		for i := range q {
+			q[i] = SampleIAT(tmpl.quantiles, s.rng)
+		}
+		return q
+	}
+	a, b := seq(42), seq(42)
+	for i := range a {
+		if a[i] != b[i] {
+			t.Fatalf("seed=42 not deterministic at i=%d: %v != %v", i, a[i], b[i])
+		}
+	}
+}
+
+func TestWrapWithSeedDifferentSeeds(t *testing.T) {
+	tmpl, err := NewTemplate([]float64{0.2, 1, 4, 12, 40}, Config{MaxDelay: MaxDelayLimit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq := func(seed uint64) []time.Duration {
+		s := tmpl.WrapWithSeed(&stubLink{}, seed).(*shaper)
+		q := make([]time.Duration, 64)
+		for i := range q {
+			q[i] = SampleIAT(tmpl.quantiles, s.rng)
+		}
+		return q
+	}
+	a, b := seq(1), seq(2)
+	same := 0
+	for i := range a {
+		if a[i] == b[i] {
+			same++
+		}
+	}
+	// 64 samples from a continuous distribution: coincident samples are
+	// possible but rare. A handful is noise; a dozen would mean the seeds
+	// did not diverge.
+	if same > 4 {
+		t.Fatalf("seeds 1 and 2 produced %d/64 equal samples; want sequences to diverge", same)
+	}
+}
+
+func TestWrapWithSeedZeroUsesTemplateSeed(t *testing.T) {
+	tmpl, err := NewTemplate([]float64{0.2, 1, 4, 12, 40}, Config{Seed: 7, MaxDelay: MaxDelayLimit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrap := tmpl.Wrap(&stubLink{}).(*shaper)
+	withZero := tmpl.WrapWithSeed(&stubLink{}, 0).(*shaper)
+	for i := 0; i < 32; i++ {
+		a := SampleIAT(tmpl.quantiles, wrap.rng)
+		b := SampleIAT(tmpl.quantiles, withZero.rng)
+		if a != b {
+			t.Fatalf("i=%d: Wrap=%v, WrapWithSeed(0)=%v; want same", i, a, b)
 		}
 	}
 }
