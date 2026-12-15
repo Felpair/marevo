@@ -80,6 +80,6 @@ func init() {
 	register(IPPacket, typeInfo{name: "IP_PACKET", stream: streamNone, minLen: 20, maxLen: -1})
 	register(Ping, typeInfo{name: "PING", stream: streamNone, minLen: 8, maxLen: 8})
 	register(Pong, typeInfo{name: "PONG", stream: streamNone, minLen: 8, maxLen: 8})
-	register(Rekey, typeInfo{name: "REKEY", stream: streamNone, maxLen: 0})
+	register(Rekey, typeInfo{name: "REKEY", stream: streamNone, minLen: 1, maxLen: 1})
 	register(Close, typeInfo{name: "CLOSE", stream: streamNone, minLen: 4, maxLen: 4 + 256})
 }

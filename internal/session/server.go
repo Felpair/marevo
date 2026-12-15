@@ -297,8 +297,8 @@ func (s *Server) releaseIndex(idx uint32) {
 
 func (s *Server) forget(sess *Session) {
 	s.mu.Lock()
-	if s.byIndex[sess.localIndex] == sess {
-		delete(s.byIndex, sess.localIndex)
+	if idx := sess.LocalIndex(); s.byIndex[idx] == sess {
+		delete(s.byIndex, idx)
 	}
 	if s.byPeer[sess.peer] == sess {
 		delete(s.byPeer, sess.peer)

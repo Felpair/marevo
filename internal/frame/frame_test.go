@@ -20,7 +20,7 @@ func valid() []Frame {
 		{Type: IPPacket, Payload: make([]byte, 40)},
 		{Type: Ping, Payload: []byte{1, 2, 3, 4, 5, 6, 7, 8}},
 		{Type: Pong, Payload: []byte{1, 2, 3, 4, 5, 6, 7, 8}},
-		{Type: Rekey},
+		{Type: Rekey, Payload: []byte{0}},
 		{Type: Close, Payload: []byte{0, 0, 0, 0, 'b', 'y', 'e'}},
 		{Type: Data, StreamID: 1, Payload: make([]byte, MaxPayloadSize)},
 	}
@@ -55,7 +55,8 @@ func TestInvalid(t *testing.T) {
 		{"ping on a stream", Frame{Type: Ping, StreamID: 1, Payload: make([]byte, 8)}, ErrInvalidFrame},
 		{"short ping", Frame{Type: Ping, Payload: make([]byte, 7)}, ErrInvalidFrame},
 		{"undefined flag", Frame{Type: Data, Flags: 0x80, StreamID: 1}, ErrInvalidFrame},
-		{"rekey with payload", Frame{Type: Rekey, Payload: []byte{1}}, ErrInvalidFrame},
+		{"rekey without reason", Frame{Type: Rekey}, ErrInvalidFrame},
+		{"rekey oversized", Frame{Type: Rekey, Payload: []byte{1, 2}}, ErrInvalidFrame},
 		{"tiny ip packet", Frame{Type: IPPacket, Payload: make([]byte, 19)}, ErrInvalidFrame},
 		{"unknown mandatory", Frame{Type: 0x7F}, ErrUnknownType},
 		{"too large", Frame{Type: Data, StreamID: 1, Payload: make([]byte, MaxPayloadSize+1)}, ErrTooLarge},

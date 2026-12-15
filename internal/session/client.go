@@ -165,7 +165,7 @@ func (s *Session) linkReadLoop() {
 		}
 		for _, pkt := range pkts {
 			if packetType(pkt) == typeData && len(pkt) >= dataHeaderSize &&
-				binary.BigEndian.Uint32(pkt[4:8]) == s.localIndex {
+				s.findKeypair(binary.BigEndian.Uint32(pkt[4:8])) != nil {
 				rb.add(s, pkt, netipZero)
 			}
 		}

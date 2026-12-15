@@ -298,7 +298,7 @@ func TestRoaming(t *testing.T) {
 	// The client "moves": a fresh authenticated packet arrives from a new socket.
 	var pt []byte
 	pt, _ = frame.Append(pt, &frame.Frame{Type: frame.Data, StreamID: 1, Payload: []byte("moved")})
-	pkt, err := cli.seal(nil, pt)
+	pkt, err := cli.seal(cli.current.Load(), nil, pt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +325,7 @@ func TestForgedPacketDoesNotMoveAddress(t *testing.T) {
 
 	var pt []byte
 	pt, _ = frame.Append(pt, &frame.Frame{Type: frame.Data, StreamID: 1, Payload: []byte("x")})
-	pkt, _ := cli.seal(nil, pt)
+	pkt, _ := cli.seal(cli.current.Load(), nil, pt)
 	pkt[len(pkt)-1] ^= 1 // break the tag
 	rawSend(t, e, pkt)
 	time.Sleep(100 * time.Millisecond)
@@ -663,8 +663,8 @@ func TestStreamLinkHandshake(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if s.remoteIndex != 7 || !s.Props().Reliable {
-		t.Fatalf("remote index %d, props %+v", s.remoteIndex, s.Props())
+	if s.current.Load().remoteIdx != 7 || !s.Props().Reliable {
+		t.Fatalf("remote index %d, props %+v", s.current.Load().remoteIdx, s.Props())
 	}
 }
 

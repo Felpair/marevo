@@ -27,6 +27,7 @@ type rxBatcher struct {
 
 type rxJob struct {
 	s     *Session
+	kp    *keypair
 	from  netip.AddrPort
 	nonce uint64
 	hdr   [dataHeaderSize]byte
@@ -38,17 +39,23 @@ type rxJob struct {
 }
 
 // add validates a packet cheaply (length, state, replay pre-check) and
-// queues it. Called serially from the reader, so touching s.replay is safe.
+// queues it. Called serially from the reader, so touching the key pair's
+// replay window is safe.
 func (b *rxBatcher) add(s *Session, pkt []byte, from netip.AddrPort) {
 	if s == nil || len(pkt) < DataOverhead || s.State() != StateActive {
 		return
 	}
+	idx := binary.BigEndian.Uint32(pkt[4:8])
+	kp := s.findKeypair(idx)
+	if kp == nil {
+		return // unknown local index: not this session's key pair, drop
+	}
 	n := binary.BigEndian.Uint64(pkt[8:16])
-	if !s.replay.Check(n) {
+	if !kp.window.Check(n) {
 		s.replayed.Add(1)
 		return
 	}
-	j := rxJob{s: s, from: from, nonce: n, ct: pkt[dataHeaderSize:]}
+	j := rxJob{s: s, kp: kp, from: from, nonce: n, ct: pkt[dataHeaderSize:]}
 	copy(j.hdr[:], pkt[:dataHeaderSize])
 	b.jobs = append(b.jobs, j)
 }
@@ -74,7 +81,7 @@ func (b *rxBatcher) run() {
 	parallelFor(len(b.jobs), func(i int) {
 		j := &b.jobs[i]
 		dst := b.arena[j.off : j.off : j.off+j.n]
-		j.pt, j.err = j.s.recv.DecryptWithNonce(dst, j.nonce, j.hdr[:], j.ct)
+		j.pt, j.err = j.kp.recv.DecryptWithNonce(dst, j.nonce, j.hdr[:], j.ct)
 	})
 
 	for i := range b.jobs {
@@ -96,7 +103,7 @@ func (b *rxBatcher) apply(j *rxJob) {
 		s.invalid.Add(1)
 		return
 	}
-	if !s.replay.Update(j.nonce) {
+	if !j.kp.window.Update(j.nonce) {
 		s.replayed.Add(1)
 		return
 	}

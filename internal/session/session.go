@@ -104,17 +104,12 @@ const arenaSize = 64 << 10
 // Session is an established encrypted channel. Send is safe for concurrent
 // use; Recv should be called from one goroutine.
 type Session struct {
-	localIndex  uint32
-	remoteIndex uint32
-	peer        PeerKey
+	peer PeerKey
 
-	send    *crypto.CipherState
-	recv    *crypto.CipherState
-	counter atomic.Uint64
-
-	// Receive path: used only by the single reader goroutine
-	// (client read loop or server dispatcher).
-	replay crypto.ReplayWindow
+	// current is the active key pair: what Send seals under and what the
+	// receive path looks up by local index. Step 1 of rekey: exactly one, no
+	// next/linger yet.
+	current atomic.Pointer[keypair]
 
 	link     transport.Link
 	ownsLink bool
@@ -176,16 +171,12 @@ func newSession(p sessionParams) *Session {
 		p.queue = defaultQueueSize
 	}
 	s := &Session{
-		localIndex:  p.local,
-		remoteIndex: p.remote,
-		peer:        p.peer,
-		send:        p.send,
-		recv:        p.recv,
-		link:        p.link,
-		ownsLink:    p.ownsLink,
-		timers:      p.timers.withDefaults(),
-		now:         p.now,
-		pad:         p.pad,
+		peer:     p.peer,
+		link:     p.link,
+		ownsLink: p.ownsLink,
+		timers:   p.timers.withDefaults(),
+		now:      p.now,
+		pad:      p.pad,
 		// Every batch holds at least one frame, so a channel as long as
 		// the frame limit never blocks; the limit itself is enforced by
 		// the queued counter.
@@ -193,6 +184,7 @@ func newSession(p sessionParams) *Session {
 		queueMax: int64(p.queue),
 		done:     make(chan struct{}),
 	}
+	s.current.Store(newKeypair(p.local, p.remote, p.send, p.recv))
 	now := s.now().UnixNano()
 	s.lastRecv.Store(now)
 	s.lastSend.Store(now)
@@ -234,8 +226,19 @@ func (s *Session) padTo(dst []byte, curLen int) []byte {
 
 func (s *Session) State() State          { return State(s.state.Load()) }
 func (s *Session) Peer() PeerKey         { return s.peer }
-func (s *Session) LocalIndex() uint32    { return s.localIndex }
+func (s *Session) LocalIndex() uint32    { return s.current.Load().localIdx }
 func (s *Session) Done() <-chan struct{} { return s.done }
+
+// findKeypair returns the key pair that owns the given local (receive) index,
+// or nil. Step 1 of rekey: only current exists, so a match is the only valid
+// case; an unknown index (e.g. a stale packet from a previous session) is
+// dropped by the caller. Step 2 extends this to next and linger.
+func (s *Session) findKeypair(idx uint32) *keypair {
+	if kp := s.current.Load(); kp != nil && kp.localIdx == idx {
+		return kp
+	}
+	return nil
+}
 func (s *Session) RTT() time.Duration    { return time.Duration(s.rtt.Load()) }
 func (s *Session) DroppedFrames() uint64 { return s.dropped.Load() }
 
@@ -283,6 +286,7 @@ func (s *Session) sendFrames(ctx context.Context, expectReply bool, frames ...fr
 	if s.State() != StateActive {
 		return s.closedErr()
 	}
+	kp := s.current.Load()
 	ptb := getBuf()
 	defer putBuf(ptb)
 	pt := (*ptb)[:0]
@@ -298,7 +302,7 @@ func (s *Session) sendFrames(ctx context.Context, expectReply bool, frames ...fr
 	pt = s.padTo(pt, len(pt))
 	outb := getBuf()
 	defer putBuf(outb)
-	pkt, err := s.seal((*outb)[:0], pt)
+	pkt, err := s.seal(kp, (*outb)[:0], pt)
 	if err != nil {
 		return err
 	}
@@ -318,20 +322,24 @@ func (s *Session) sendFrames(ctx context.Context, expectReply bool, frames ...fr
 // seal builds a data packet around plaintext frames. EncryptWithNonce does
 // not touch CipherState fields, so concurrent senders only share the
 // atomic counter.
-func (s *Session) seal(dst, pt []byte) ([]byte, error) {
-	n := s.counter.Add(1) - 1
+// seal builds a data packet around plaintext frames using the given key
+// pair. EncryptWithNonce does not touch CipherState fields, so concurrent
+// senders only share the atomic counter.
+func (s *Session) seal(kp *keypair, dst, pt []byte) ([]byte, error) {
+	n := kp.counter.Add(1) - 1
 	if n >= rejectAfterMessages {
 		return nil, ErrRekeyRequired
 	}
-	return s.sealN(dst, n, pt)
+	return s.sealN(kp, dst, n, pt)
 }
 
 // sealN builds a data packet with an already reserved counter value.
-func (s *Session) sealN(dst []byte, n uint64, pt []byte) ([]byte, error) {
+// sealN builds a data packet with an already reserved counter value.
+func (s *Session) sealN(kp *keypair, dst []byte, n uint64, pt []byte) ([]byte, error) {
 	var hdr [dataHeaderSize]byte
-	putDataHeader(hdr[:], s.remoteIndex, n)
+	putDataHeader(hdr[:], kp.remoteIdx, n)
 	dst = append(dst, hdr[:]...)
-	return s.send.EncryptWithNonce(dst, n, hdr[:], pt)
+	return kp.send.EncryptWithNonce(dst, n, hdr[:], pt)
 }
 
 // SendBatch sends every frame in its own packet, all handed to the link in
@@ -347,7 +355,8 @@ func (s *Session) SendBatch(ctx context.Context, frames []frame.Frame) error {
 		return s.closedErr()
 	}
 	k := uint64(len(frames))
-	first := s.counter.Add(k) - k
+	kp := s.current.Load()
+	first := kp.counter.Add(k) - k
 	if first+k > rejectAfterMessages {
 		return ErrRekeyRequired
 	}
@@ -396,7 +405,7 @@ func (s *Session) SendBatch(ctx context.Context, frames []frame.Frame) error {
 		j := &sb.jobs[i]
 		pt := sb.pt[j.ptOff : j.ptOff+j.ptLen]
 		dst := sb.out[j.outOff : j.outOff : j.outOff+j.ptLen+DataOverhead]
-		out, err := s.sealN(dst, j.nonce, pt)
+		out, err := s.sealN(kp, dst, j.nonce, pt)
 		j.outLen, j.err = len(out), err
 	})
 
@@ -595,8 +604,10 @@ func (s *Session) handleFrame(f frame.Frame) error {
 		s.closeLocal(ErrPeerClosed)
 		return errStopDecode
 	case frame.Rekey:
-		// Not implemented yet: a peer must not send it in this version.
-		return fmt.Errorf("unexpected %s", f.Type)
+		// v1 does not send REKEY: nudge and confirm are deferred past v1
+		// (REKEY-SPEC.md §5.3). Ignore a received one — an unknown reason
+		// from a newer or confused peer must not break the session.
+		return nil
 	default:
 		// Copy out of the decrypt buffer into the arena. Earlier frames
 		// keep their part of an old arena when a new one is started.
