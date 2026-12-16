@@ -30,6 +30,23 @@ type ClientConfig struct {
 	// Pad, if set, enables per-datagram size padding on the send path:
 	// it maps a packet's plaintext length to a target length. nil = off.
 	Pad func(ptLen int) int
+
+	// Rekey triggers (client-driven, REKEY-SPEC.md §4). The client starts a
+	// rekey once the current key is RekeyAfter old (plus up to RekeyJitter of
+	// randomness, so peers desync) or RekeyAfterBytes have been sent on it.
+	// Both default off (0): rekey is opt-in until configured. RekeyLinger is
+	// how long the old key keeps receiving after the switch (default 5s);
+	// RekeyBackoff is the base wait after a failed attempt (default 5s).
+	RekeyAfter      time.Duration
+	RekeyJitter     time.Duration
+	RekeyAfterBytes uint64
+	RekeyLinger     time.Duration
+	RekeyBackoff    time.Duration
+}
+
+// rekeyEnabled reports whether any rekey trigger is configured.
+func (c *ClientConfig) rekeyEnabled() bool {
+	return c.RekeyAfter > 0 || c.RekeyAfterBytes > 0
 }
 
 func (c *ClientConfig) defaults() {
@@ -119,8 +136,11 @@ func Dial(ctx context.Context, link transport.Link, cfg ClientConfig) (*Session,
 			send: send, recv: recv,
 			link: link, ownsLink: true,
 			timers: cfg.Timers, queue: cfg.QueueSize, now: cfg.Now,
-			pad: cfg.Pad,
+			pad: cfg.Pad, rekeyLinger: cfg.RekeyLinger,
 		})
+		if cfg.rekeyEnabled() {
+			s.attachClientRekey(cfg)
+		}
 		go s.linkReadLoop()
 		s.start()
 		return s, nil
@@ -164,9 +184,13 @@ func (s *Session) linkReadLoop() {
 			return
 		}
 		for _, pkt := range pkts {
-			if packetType(pkt) == typeData && len(pkt) >= dataHeaderSize &&
-				s.findKeypair(binary.BigEndian.Uint32(pkt[4:8])) != nil {
+			switch {
+			case packetType(pkt) == typeData && len(pkt) >= dataHeaderSize &&
+				s.findKeypair(binary.BigEndian.Uint32(pkt[4:8])) != nil:
 				rb.add(s, pkt, netipZero)
+			case packetType(pkt) == typeResp && s.clientRekey != nil:
+				// Response to an in-flight client-driven rekey handshake.
+				s.onRekeyResp(pkt)
 			}
 		}
 		rb.run()

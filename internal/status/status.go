@@ -42,6 +42,10 @@ type Peer struct {
 	Lost       uint64  `json:"lost"`
 	Invalid    uint64  `json:"invalid"`
 	Replayed   uint64  `json:"replayed"`
+	// Rekey.
+	KeyAgeSeconds float64 `json:"key_age_seconds"`
+	Generation    uint64  `json:"generation"`
+	Rekeying      bool    `json:"rekeying"`
 }
 
 // JSON serves the snapshot as application/json. provider is called per request
@@ -99,7 +103,7 @@ footer{padding:10px 20px;color:#6e7681;border-top:1px solid #21262d}
 <table>
   <thead><tr>
     <th>peer</th><th>via</th><th>up</th>
-    <th>&#8595; rate</th><th>&#8593; rate</th><th>rtt</th><th>loss</th>
+    <th>&#8595; rate</th><th>&#8593; rate</th><th>rtt</th><th>loss</th><th>key</th>
     <th>rx</th><th>tx</th><th>rx pkts</th><th>tx pkts</th><th>inval</th><th>replay</th>
   </tr></thead>
   <tbody id="rows"></tbody>
@@ -140,6 +144,8 @@ async function tick(){
       tr.appendChild(cell(up==null?'—':human(up)+'/s'));
       tr.appendChild(cell(p.rtt_ms?p.rtt_ms.toFixed(1)+'ms':'—',rttCls));
       tr.appendChild(cell(p.lost,lossCls));
+      var keyTxt='g'+p.generation+(p.rekeying?' ↻':'')+' · '+dur(p.key_age_seconds);
+      tr.appendChild(cell(keyTxt,p.rekeying?'warn':''));
       tr.appendChild(cell(human(p.rx_bytes)));
       tr.appendChild(cell(human(p.tx_bytes)));
       tr.appendChild(cell(p.rx_packets));

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -134,6 +135,46 @@ func (o Obfs) validate(e *errs) {
 	}
 }
 
+// Rekey configures client-driven session rekeying (REKEY-SPEC.md §4). Durations
+// are Go duration strings ("10m", "30s"); empty means off/default. All off by
+// default, so rekey is opt-in until configured.
+type Rekey struct {
+	After      string `toml:"after"`       // rekey once the key is this old; empty = off
+	Jitter     string `toml:"jitter"`      // random extra added to After, so peers desync
+	AfterBytes uint64 `toml:"after_bytes"` // rekey after this many sent bytes; 0 = off
+	Linger     string `toml:"linger"`      // old key keeps receiving this long; empty = 5s
+	Backoff    string `toml:"backoff"`     // base wait after a failed attempt; empty = 5s
+}
+
+func (r Rekey) field(name, v string, e *errs) time.Duration {
+	if v == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		e.add("rekey.%s must be a non-negative duration, got %q", name, v)
+		return 0
+	}
+	return d
+}
+
+// Durations validates and returns the parsed durations (after, jitter, linger,
+// backoff). Errors are collected into e.
+func (r Rekey) Durations(e *errs) (after, jitter, linger, backoff time.Duration) {
+	return r.field("after", r.After, e), r.field("jitter", r.Jitter, e),
+		r.field("linger", r.Linger, e), r.field("backoff", r.Backoff, e)
+}
+
+// Resolve returns the parsed durations, assuming the config already passed
+// validation (invalid strings resolve to 0).
+func (r Rekey) Resolve() (after, jitter, linger, backoff time.Duration) {
+	p := func(s string) time.Duration { d, _ := time.ParseDuration(s); return d }
+	return p(r.After), p(r.Jitter), p(r.Linger), p(r.Backoff)
+}
+
+// Enabled reports whether any trigger is configured.
+func (r Rekey) Enabled() bool { after, _, _, _ := r.Resolve(); return after > 0 || r.AfterBytes > 0 }
+
 // Node is the configuration of marevo-node.
 type Node struct {
 	Listen         string        `toml:"listen"`
@@ -166,6 +207,7 @@ type Client struct {
 	DNS             []string      `toml:"dns"`
 	Observability   Observability `toml:"observability"`
 	Obfs            Obfs          `toml:"obfs"`
+	Rekey           Rekey         `toml:"rekey"`
 }
 
 // Defaults; they match the flags of the binaries.
@@ -496,6 +538,7 @@ func (c Client) Validate() (ClientResolved, error) {
 	c.UDP.validate(&e)
 	c.Observability.validate(&e)
 	c.Obfs.validate(&e)
+	c.Rekey.Durations(&e) // validates the duration strings
 	if c.Route != "all" && c.Route != "subnet" {
 		e.add("route must be \"all\" or \"subnet\", got %q", c.Route)
 	}

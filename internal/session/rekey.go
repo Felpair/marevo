@@ -107,6 +107,9 @@ func (s *Session) maybePromote(kp *keypair) {
 	s.sending.Store(kp) // both sides are on next by now; make it explicit
 	s.next.Store(nil)
 	s.rekeying.Store(false)
+	s.keyEstablished.Store(s.now().UnixNano())
+	s.rekeys.Add(1)
+	s.generation.Add(1)
 	s.rekeyMu.Unlock()
 
 	s.onPromoted()
@@ -156,6 +159,7 @@ func (s *Session) abortRekey() {
 	if nx := s.next.Load(); nx != nil {
 		s.sending.Store(s.current.Load()) // undo the initiator switch, if any
 		s.retirePairLocked(nx)
+		s.rekeyFailures.Add(1)
 	}
 	s.rekeying.Store(false)
 	s.rekeyMu.Unlock()

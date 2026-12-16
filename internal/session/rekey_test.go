@@ -270,6 +270,68 @@ func TestRekeyNoConcurrent(t *testing.T) {
 	}
 }
 
+// TestClientRekeyEndToEnd exercises the whole client-driven rekey over real
+// UDP: the client's age trigger fires, it re-handshakes over the live link,
+// the node attaches the new pair to the same session, both promote, the old
+// index is freed, and data keeps flowing — all without application traffic
+// (keepalives alone drive it).
+func TestClientRekeyEndToEnd(t *testing.T) {
+	timers := Timers{Keepalive: 50 * time.Millisecond, DeadTimeout: 5 * time.Second}
+	e := newEnv(t, func(c *ServerConfig) { c.Timers = timers })
+	ctx := ctxT(t)
+	cfg := e.clientCfg()
+	cfg.Timers = timers
+	cfg.RekeyAfter = 120 * time.Millisecond
+	cfg.RekeyLinger = 120 * time.Millisecond
+	cli, _ := e.dial(t, cfg, nil)
+	srv, err := e.srv.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Data path works before any rekey.
+	if err := cli.Send(ctx, data(1, "hello")); err != nil {
+		t.Fatal(err)
+	}
+	mustRecvData(t, srv, "hello")
+
+	cliIdx0 := cli.current.Load().localIdx
+	srvIdx0 := srv.current.Load().localIdx
+
+	// Keepalives alone must drive a full rekey on both sides.
+	waitForMsg(t, 5*time.Second, func() bool {
+		return cli.Stats().Generation >= 1 && srv.Stats().Generation >= 1
+	}, "client-driven rekey completes on both sides")
+
+	if cli.current.Load().localIdx == cliIdx0 {
+		t.Fatal("client key did not rotate")
+	}
+	if srv.current.Load().localIdx == srvIdx0 {
+		t.Fatal("server key did not rotate")
+	}
+	if e.srv.Stats().Rekeys < 1 {
+		t.Fatalf("server did not count the rekey handshake: %d", e.srv.Stats().Rekeys)
+	}
+
+	// The old server receive index is freed after linger.
+	waitForMsg(t, 2*time.Second, func() bool {
+		e.srv.mu.Lock()
+		_, still := e.srv.byIndex[srvIdx0]
+		e.srv.mu.Unlock()
+		return !still
+	}, "old server index freed after linger")
+
+	// Data keeps flowing on the rotated keys, same session object.
+	if err := cli.Send(ctx, data(1, "afterrekey")); err != nil {
+		t.Fatal(err)
+	}
+	mustRecvData(t, srv, "afterrekey")
+
+	if cli.State() != StateActive || srv.State() != StateActive {
+		t.Fatalf("session not active after rekey: %v / %v", cli.Err(), srv.Err())
+	}
+}
+
 // TestSessionLossAccounting checks the receive-loss estimate: highest counter
 // seen plus one, minus the number accepted, summed across key pairs and kept
 // across a retire.

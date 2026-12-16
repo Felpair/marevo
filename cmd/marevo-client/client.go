@@ -131,6 +131,11 @@ func run(log *slog.Logger, cfg config.Client) error {
 	go tunToSession(ctx, log, dev, &c.cur, udp.Batch)
 
 	scfg := session.ClientConfig{Static: key, ServerStatic: res.ServerKey[:]}
+	scfg.RekeyAfter, scfg.RekeyJitter, scfg.RekeyLinger, scfg.RekeyBackoff = cfg.Rekey.Resolve()
+	scfg.RekeyAfterBytes = cfg.Rekey.AfterBytes
+	if cfg.Rekey.Enabled() {
+		log.Info("rekey on", "after", cfg.Rekey.After, "jitter", cfg.Rekey.Jitter, "after_bytes", cfg.Rekey.AfterBytes)
+	}
 	var prof *profile.Profile
 	if cfg.Obfs.ProfileFile != "" {
 		p, perr := profile.Load(cfg.Obfs.ProfileFile)
@@ -348,6 +353,7 @@ func (c *client) statusSnapshot(nodeID, server, transport string, start time.Tim
 			RxPackets: st.RxPackets, TxPackets: st.TxPackets,
 			RTTMillis: float64(st.RTT.Microseconds()) / 1000,
 			Lost:      st.Lost, Invalid: st.Invalid, Replayed: st.Replayed,
+			KeyAgeSeconds: st.KeyAge.Seconds(), Generation: st.Generation, Rekeying: st.Rekeying,
 		})
 	}
 	return snap
@@ -385,6 +391,11 @@ func (c *client) registry(dev tun.Device, nodeID string) *metrics.Registry {
 	r.Gauge("marevo_rtt_seconds", "Last measured round-trip time to the node.", func() float64 { return stats().RTT.Seconds() })
 	r.Counter("marevo_rx_lost_packets_total", "Estimated packets never delivered in the current session (gaps past the replay window).", func() float64 { return float64(stats().Lost) })
 	r.Gauge("marevo_session_age_seconds", "How long the current session has been up.", func() float64 { return stats().Age.Seconds() })
+	r.Counter("marevo_rekeys_total", "Completed session rekeys (key rotations).", func() float64 { return float64(stats().Rekeys) })
+	r.Counter("marevo_rekey_failures_total", "Rekey attempts that failed or timed out.", func() float64 { return float64(stats().RekeyFailures) })
+	r.Gauge("marevo_session_key_age_seconds", "Age of the current session key (resets on each rekey).", func() float64 { return stats().KeyAge.Seconds() })
+	r.Gauge("marevo_key_generation", "Current key generation; increments on each rekey.", func() float64 { return float64(stats().Generation) })
+	r.Gauge("marevo_rekeying", "1 while a rekey handover is in progress.", func() float64 { return metrics.Bool(stats().Rekeying) })
 	if d, ok := dev.(interface{ Malformed() uint64 }); ok {
 		r.Counter("marevo_tun_malformed_total", "Packets from the kernel that could not be parsed.",
 			func() float64 { return float64(d.Malformed()) })

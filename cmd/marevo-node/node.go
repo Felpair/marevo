@@ -600,6 +600,7 @@ func (n *node) statusSnapshot(nodeID string, start time.Time) status.Snapshot {
 			RxPackets: st.RxPackets, TxPackets: st.TxPackets,
 			RTTMillis: float64(st.RTT.Microseconds()) / 1000,
 			Lost:      st.Lost, Invalid: st.Invalid, Replayed: st.Replayed,
+			KeyAgeSeconds: st.KeyAge.Seconds(), Generation: st.Generation, Rekeying: st.Rekeying,
 		})
 	}
 	snap.Rejects = n.rejectTotals()
@@ -676,6 +677,12 @@ func (n *node) registry(udp transport.UDPOptions, nodeID string) *metrics.Regist
 		n.h2Rej.emit(e, "h2")
 		n.streamRej.emit(e, "stream")
 	})
+	r.Counter("marevo_rekeys_total", "UDP handshakes that rekeyed a live session instead of opening a new one.", func() float64 {
+		if n.srv == nil {
+			return 0
+		}
+		return float64(n.srv.Stats().Rekeys)
+	})
 	r.Counter("marevo_unknown_session_packets_total", "UDP data packets for a session the node does not have.",
 		func() float64 {
 			if n.srv == nil {
@@ -722,6 +729,9 @@ func (n *node) registry(udp transport.UDPOptions, nodeID string) *metrics.Regist
 	perPeer("marevo_peer_rtt_seconds", "Last measured round-trip time.", func(s session.Stats) float64 { return s.RTT.Seconds() }, true)
 	perPeer("marevo_peer_rx_lost_packets_total", "Estimated packets never delivered from the client (gaps past the replay window).", func(s session.Stats) float64 { return float64(s.Lost) }, false)
 	perPeer("marevo_peer_session_age_seconds", "How long the current session has been up.", func(s session.Stats) float64 { return s.Age.Seconds() }, true)
+	perPeer("marevo_peer_key_age_seconds", "Age of the client's current session key (resets on rekey).", func(s session.Stats) float64 { return s.KeyAge.Seconds() }, true)
+	perPeer("marevo_peer_rekeys_total", "Completed rekeys on the session.", func(s session.Stats) float64 { return float64(s.Rekeys) }, false)
+	perPeer("marevo_peer_rekeying", "1 while a rekey handover is in progress.", func(s session.Stats) float64 { return metrics.Bool(s.Rekeying) }, true)
 
 	if d, ok := n.dev.(interface{ Malformed() uint64 }); ok {
 		r.Counter("marevo_tun_malformed_total", "Packets from the kernel that could not be parsed.",

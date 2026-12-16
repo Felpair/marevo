@@ -74,6 +74,7 @@ type Server struct {
 	// Handshake outcomes and stray packets, read by metrics. The server
 	// never answers failures, so these counters are the only trace of them.
 	hsOK, hsBad, hsUnknownKey, hsClockSkew, hsReplay atomic.Uint64
+	hsRekey                                          atomic.Uint64
 	unknownSession                                   atomic.Uint64
 }
 
@@ -83,6 +84,9 @@ type ServerStats struct {
 	// Rejected handshakes by reason: malformed or not for this key,
 	// unknown client key, clock difference too large, repeated message 1.
 	HandshakesBad, HandshakesUnknownKey, HandshakesClockSkew, HandshakesReplay uint64
+	// Rekeys are handshakes that added a key pair to a live session instead
+	// of opening a new one.
+	Rekeys uint64
 	// UnknownSessionPackets are data packets for an index the server does
 	// not have, e.g. from a client of a session closed or replaced.
 	UnknownSessionPackets uint64
@@ -93,7 +97,8 @@ func (s *Server) Stats() ServerStats {
 	return ServerStats{
 		HandshakesOK: s.hsOK.Load(), HandshakesBad: s.hsBad.Load(),
 		HandshakesUnknownKey: s.hsUnknownKey.Load(), HandshakesClockSkew: s.hsClockSkew.Load(),
-		HandshakesReplay: s.hsReplay.Load(), UnknownSessionPackets: s.unknownSession.Load(),
+		HandshakesReplay: s.hsReplay.Load(), Rekeys: s.hsRekey.Load(),
+		UnknownSessionPackets: s.unknownSession.Load(),
 	}
 }
 
@@ -206,7 +211,8 @@ func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort
 	}
 
 	ts := int64(binary.BigEndian.Uint64(payload[:8]))
-	clientIndex := binary.BigEndian.Uint32(payload[8:])
+	clientIndex := binary.BigEndian.Uint32(payload[8:12])
+	flags := payload[12]
 	if skew := s.cfg.Now().UnixNano() - ts; skew > int64(s.cfg.MaxClockSkew) || -skew > int64(s.cfg.MaxClockSkew) {
 		s.hsClockSkew.Add(1)
 		return
@@ -219,6 +225,20 @@ func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort
 		return
 	}
 	s.lastTS[peer] = ts
+	// Rekey: a flagged init from a peer with a live session adds a new key
+	// pair to that session (REKEY-SPEC.md §4) instead of replacing it. An
+	// unflagged init, or one with no live session, is a normal (re)connect.
+	if flags&initFlagRekey != 0 {
+		if existing := s.byPeer[peer]; existing != nil && existing.State() == StateActive {
+			local, err := s.newIndexLocked()
+			s.mu.Unlock()
+			if err != nil {
+				return
+			}
+			s.attachNext(ctx, existing, hs, clientIndex, local, from)
+			return
+		}
+	}
 	local, err := s.newIndexLocked()
 	s.mu.Unlock()
 	if err != nil {
@@ -250,6 +270,7 @@ func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort
 		pad: s.cfg.Pad,
 	})
 	sess.onClose = append(sess.onClose, func() { s.forget(sess) })
+	sess.onRetire = func(idx uint32) { s.forgetIndex(idx, sess) }
 
 	s.mu.Lock()
 	old := s.byPeer[peer]
@@ -271,6 +292,42 @@ func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort
 	default:
 		sess.closeLocal(ErrAcceptQueueFull)
 	}
+}
+
+// attachNext completes a rekey on the node side: it derives the new key pair
+// from the (already read) handshake, routes its index to the existing
+// session, installs it as that session's next, and answers with a typeResp.
+// The existing session keeps running; the old key pair retires after linger.
+// local is a freshly reserved index (byIndex[local] == nil).
+func (s *Server) attachNext(ctx context.Context, existing *Session, hs *crypto.HandshakeState, clientIndex, local uint32, from netip.AddrPort) {
+	var rp [respPayloadSize]byte
+	binary.BigEndian.PutUint32(rp[:], local)
+	hdr := []byte{typeResp, 0, 0, 0, 0, 0, 0, 0}
+	binary.BigEndian.PutUint32(hdr[4:], clientIndex)
+	msg, send, recv, err := hs.WriteMessage(hdr, rp[:])
+	if err != nil {
+		s.releaseIndex(local)
+		return
+	}
+	kp := newKeypair(local, clientIndex, send, recv)
+
+	// Route the new index to the session and install next before answering,
+	// so a data packet on the new key that races the response still lands.
+	s.mu.Lock()
+	s.byIndex[local] = existing
+	s.mu.Unlock()
+	existing.beginNextResponder(kp)
+
+	dl, err := transport.NewDatagramLink(s.conn, from, transport.DatagramLinkConfig{MTU: s.cfg.MTU})
+	if err != nil {
+		existing.abortRekey() // retires kp and frees its index via onRetire
+		return
+	}
+	if err := dl.WritePacket(ctx, msg); err != nil {
+		existing.abortRekey()
+		return
+	}
+	s.hsRekey.Add(1)
 }
 
 // newIndexLocked reserves a random unused index. s.mu must be held.
@@ -297,11 +354,23 @@ func (s *Server) releaseIndex(idx uint32) {
 
 func (s *Server) forget(sess *Session) {
 	s.mu.Lock()
-	if idx := sess.LocalIndex(); s.byIndex[idx] == sess {
-		delete(s.byIndex, idx)
+	for _, idx := range sess.liveIndices() { // current, and any next/linger mid-rekey
+		if s.byIndex[idx] == sess {
+			delete(s.byIndex, idx)
+		}
 	}
 	if s.byPeer[sess.peer] == sess {
 		delete(s.byPeer, sess.peer)
+	}
+	s.mu.Unlock()
+}
+
+// forgetIndex frees one of a session's receive indexes (a retired key pair),
+// leaving the session's other indexes in place.
+func (s *Server) forgetIndex(idx uint32, sess *Session) {
+	s.mu.Lock()
+	if s.byIndex[idx] == sess {
+		delete(s.byIndex, idx)
 	}
 	s.mu.Unlock()
 }

@@ -125,6 +125,14 @@ type Session struct {
 	// rxLostBase carries forward the receive-loss of retired key pairs, so a
 	// rekey does not reset the session's Lost count (§5.2 retire).
 	rxLostBase atomic.Uint64
+
+	// Rekey observability. keyEstablished is when the current key pair took
+	// over (session start, then each promotion), the basis for key age and
+	// the client's age trigger. generation counts completed rekeys.
+	keyEstablished atomic.Int64
+	rekeys         atomic.Uint64
+	rekeyFailures  atomic.Uint64
+	generation     atomic.Uint64
 	// onRetire, if set, is called with a retired pair's local index when
 	// linger ends, so the node can free it from its index table. Both sides
 	// allocate a receive index per pair, so both retire one (§5.2).
@@ -132,6 +140,9 @@ type Session struct {
 	// onPromote, if set, fires when next→current promotion completes, so the
 	// client can restart its age timer from promotion (§6). nil on the node.
 	onPromote func()
+	// clientRekey drives client-initiated rekeys; nil on the node and when no
+	// rekey trigger is configured.
+	clientRekey *clientRekey
 
 	link     transport.Link
 	ownsLink bool
@@ -221,6 +232,7 @@ func newSession(p sessionParams) *Session {
 	s.sending.Store(kp)
 	now := s.now().UnixNano()
 	s.connectedAt = now
+	s.keyEstablished.Store(now)
 	s.lastRecv.Store(now)
 	s.lastSend.Store(now)
 	s.state.Store(int32(StateActive))
@@ -281,6 +293,23 @@ func (s *Session) findKeypair(idx uint32) *keypair {
 	}
 	return nil
 }
+
+// liveIndices returns the local receive indexes of every live key pair
+// (current, and next/linger during a rekey), for the server's index table.
+func (s *Session) liveIndices() []uint32 {
+	out := make([]uint32, 0, 3)
+	if kp := s.current.Load(); kp != nil {
+		out = append(out, kp.localIdx)
+	}
+	if kp := s.next.Load(); kp != nil {
+		out = append(out, kp.localIdx)
+	}
+	if kp := s.linger.Load(); kp != nil {
+		out = append(out, kp.localIdx)
+	}
+	return out
+}
+
 func (s *Session) RTT() time.Duration    { return time.Duration(s.rtt.Load()) }
 func (s *Session) DroppedFrames() uint64 { return s.dropped.Load() }
 
@@ -312,6 +341,12 @@ func (s *Session) Lost() uint64 {
 		s.lostOn(s.next.Load()) + s.lostOn(s.linger.Load())
 }
 
+// KeyAge is how long the current key pair has been in use (since session
+// start or the last promotion).
+func (s *Session) KeyAge() time.Duration {
+	return s.now().Sub(time.Unix(0, s.keyEstablished.Load()))
+}
+
 // Stats is a snapshot of a session's counters.
 type Stats struct {
 	RxPackets, RxBytes uint64
@@ -321,6 +356,12 @@ type Stats struct {
 	DroppedFrames      uint64
 	RTT                time.Duration
 	Age                time.Duration
+	// Rekey.
+	Rekeys        uint64
+	RekeyFailures uint64
+	Generation    uint64
+	Rekeying      bool
+	KeyAge        time.Duration
 }
 
 // Stats returns the current counters; safe from any goroutine.
@@ -331,7 +372,12 @@ func (s *Session) Stats() Stats {
 		Invalid: s.invalid.Load(), Replayed: s.replayed.Load(),
 		Lost:          s.Lost(),
 		DroppedFrames: s.dropped.Load(), RTT: s.RTT(),
-		Age: s.Age(),
+		Age:           s.Age(),
+		Rekeys:        s.rekeys.Load(),
+		RekeyFailures: s.rekeyFailures.Load(),
+		Generation:    s.generation.Load(),
+		Rekeying:      s.rekeying.Load(),
+		KeyAge:        s.KeyAge(),
 	}
 }
 func (s *Session) Props() transport.LinkProps { return s.link.Props() }
@@ -711,6 +757,9 @@ func (s *Session) keepaliveLoop() {
 		since := func(ns int64) time.Duration { return now.Sub(time.Unix(0, ns)) }
 
 		s.retireLingerIfDue(now)
+		if s.clientRekey != nil {
+			s.clientRekeyTick(now)
+		}
 
 		if since(s.lastRecv.Load()) >= s.timers.DeadTimeout {
 			s.closeLocal(ErrTimeout)

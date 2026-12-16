@@ -19,20 +19,27 @@ const (
 
 // Packet layouts (all integers big-endian):
 //
-//	init: type rsv[3] | noise msg1 = e(32) s(32+16) payload(12+16)
-//	      payload = client timestamp unix-nanos(8) | client index(4)
+//	init: type rsv[3] | noise msg1 = e(32) s(32+16) payload(13+16)
+//	      payload = client timestamp unix-nanos(8) | client index(4) | flags(1)
 //	resp: type rsv[3] | receiver = client index(4) | noise msg2 = e(32) payload(4+16)
 //	      payload = server index(4)
 //	data: type rsv[3] | receiver index(4) | counter(8) | AEAD(frames) | tag(16)
 //
-// Session indexes travel inside the encrypted handshake payloads, so they
-// are authenticated; the cleartext receiver index only routes packets.
+// Session indexes and the init flags travel inside the encrypted handshake
+// payloads, so they are authenticated; the cleartext receiver index only
+// routes packets. The flags byte marks a rekey (REKEY-SPEC.md §4): the node
+// must not mistake a rekey for a reconnect and tear down the live session,
+// and an on-path attacker must not be able to flip that bit, so it lives in
+// the AEAD-protected payload, not the cleartext header.
 const (
 	initHeaderSize  = 4
 	respHeaderSize  = 8
 	dataHeaderSize  = 16
-	initPayloadSize = 12
+	initPayloadSize = 13 // 8 timestamp + 4 client index + 1 flags
 	respPayloadSize = 4
+
+	// Init payload flag bits.
+	initFlagRekey byte = 1 << 0 // this handshake rekeys an existing session
 
 	initSize = initHeaderSize + crypto.KeySize + crypto.KeySize + crypto.TagSize + initPayloadSize + crypto.TagSize
 	respSize = respHeaderSize + crypto.KeySize + respPayloadSize + crypto.TagSize
