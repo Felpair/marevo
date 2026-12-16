@@ -112,6 +112,9 @@ func (b *rxBatcher) apply(j *rxJob) {
 	now := s.now().UnixNano()
 	s.lastRecv.Store(now)
 	s.waitingSince.Store(0)
+	// Rekey: record a receive on this pair and, if it is next, apply the
+	// responder switch and check promotion (§5.1). Cheap no-op off-rekey.
+	s.noteReceived(j.kp)
 
 	// Roaming: only an authenticated packet may move the peer address.
 	if j.from.IsValid() {

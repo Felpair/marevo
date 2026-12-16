@@ -106,10 +106,29 @@ const arenaSize = 64 << 10
 type Session struct {
 	peer PeerKey
 
-	// current is the active key pair: what Send seals under and what the
-	// receive path looks up by local index. Step 1 of rekey: exactly one, no
-	// next/linger yet.
+	// Key pairs (REKEY-SPEC.md §5.4). current is the established pair; next is
+	// the pair from an in-flight rekey (nil otherwise); linger is the retiring
+	// old current, still able to receive until lingerUntil (nil otherwise).
+	// sending is the pair Send seals under — current normally, next after the
+	// switch, then the promoted pair. The receive path (findKeypair) accepts
+	// any of current/next/linger by local index. All four are read lock-free;
+	// rekeyMu serializes the begin/switch/promote/retire transitions.
 	current atomic.Pointer[keypair]
+	next    atomic.Pointer[keypair]
+	linger  atomic.Pointer[keypair]
+	sending atomic.Pointer[keypair]
+
+	rekeyMu     sync.Mutex
+	rekeying    atomic.Bool  // a rekey is in flight (set at begin, cleared on promote/abort)
+	lingerUntil atomic.Int64 // unix-nanos the linger pair is retired at; 0 = none
+	rekeyLinger time.Duration
+	// onRetire, if set, is called with a retired pair's local index when
+	// linger ends, so the node can free it from its index table. Both sides
+	// allocate a receive index per pair, so both retire one (§5.2).
+	onRetire func(localIdx uint32)
+	// onPromote, if set, fires when next→current promotion completes, so the
+	// client can restart its age timer from promotion (§6). nil on the node.
+	onPromote func()
 
 	link     transport.Link
 	ownsLink bool
@@ -164,19 +183,28 @@ type sessionParams struct {
 	queue         int
 	now           func() time.Time
 	pad           func(ptLen int) int
+	rekeyLinger   time.Duration // how long a retired pair still receives; default 5s
 }
+
+// defaultRekeyLinger is how long the old key pair keeps receiving after a
+// rekey, to drain reordered/in-flight packets (REKEY-SPEC.md §5.2).
+const defaultRekeyLinger = 5 * time.Second
 
 func newSession(p sessionParams) *Session {
 	if p.queue <= 0 {
 		p.queue = defaultQueueSize
 	}
+	if p.rekeyLinger <= 0 {
+		p.rekeyLinger = defaultRekeyLinger
+	}
 	s := &Session{
-		peer:     p.peer,
-		link:     p.link,
-		ownsLink: p.ownsLink,
-		timers:   p.timers.withDefaults(),
-		now:      p.now,
-		pad:      p.pad,
+		peer:        p.peer,
+		link:        p.link,
+		ownsLink:    p.ownsLink,
+		timers:      p.timers.withDefaults(),
+		now:         p.now,
+		pad:         p.pad,
+		rekeyLinger: p.rekeyLinger,
 		// Every batch holds at least one frame, so a channel as long as
 		// the frame limit never blocks; the limit itself is enforced by
 		// the queued counter.
@@ -184,7 +212,9 @@ func newSession(p sessionParams) *Session {
 		queueMax: int64(p.queue),
 		done:     make(chan struct{}),
 	}
-	s.current.Store(newKeypair(p.local, p.remote, p.send, p.recv))
+	kp := newKeypair(p.local, p.remote, p.send, p.recv)
+	s.current.Store(kp)
+	s.sending.Store(kp)
 	now := s.now().UnixNano()
 	s.lastRecv.Store(now)
 	s.lastSend.Store(now)
@@ -230,11 +260,18 @@ func (s *Session) LocalIndex() uint32    { return s.current.Load().localIdx }
 func (s *Session) Done() <-chan struct{} { return s.done }
 
 // findKeypair returns the key pair that owns the given local (receive) index,
-// or nil. Step 1 of rekey: only current exists, so a match is the only valid
-// case; an unknown index (e.g. a stale packet from a previous session) is
-// dropped by the caller. Step 2 extends this to next and linger.
+// or nil. During a rekey up to three pairs are receivable — current, next and
+// the retiring linger — each with a distinct index, so one index selects one
+// pair. An unknown index (a stale packet from a retired or previous session)
+// returns nil and is dropped by the caller.
 func (s *Session) findKeypair(idx uint32) *keypair {
 	if kp := s.current.Load(); kp != nil && kp.localIdx == idx {
+		return kp
+	}
+	if kp := s.next.Load(); kp != nil && kp.localIdx == idx {
+		return kp
+	}
+	if kp := s.linger.Load(); kp != nil && kp.localIdx == idx {
 		return kp
 	}
 	return nil
@@ -286,7 +323,7 @@ func (s *Session) sendFrames(ctx context.Context, expectReply bool, frames ...fr
 	if s.State() != StateActive {
 		return s.closedErr()
 	}
-	kp := s.current.Load()
+	kp := s.sending.Load()
 	ptb := getBuf()
 	defer putBuf(ptb)
 	pt := (*ptb)[:0]
@@ -316,12 +353,10 @@ func (s *Session) sendFrames(ctx context.Context, expectReply bool, frames ...fr
 	if expectReply {
 		s.waitingSince.CompareAndSwap(0, now)
 	}
+	s.markSent(kp)
 	return nil
 }
 
-// seal builds a data packet around plaintext frames. EncryptWithNonce does
-// not touch CipherState fields, so concurrent senders only share the
-// atomic counter.
 // seal builds a data packet around plaintext frames using the given key
 // pair. EncryptWithNonce does not touch CipherState fields, so concurrent
 // senders only share the atomic counter.
@@ -333,7 +368,6 @@ func (s *Session) seal(kp *keypair, dst, pt []byte) ([]byte, error) {
 	return s.sealN(kp, dst, n, pt)
 }
 
-// sealN builds a data packet with an already reserved counter value.
 // sealN builds a data packet with an already reserved counter value.
 func (s *Session) sealN(kp *keypair, dst []byte, n uint64, pt []byte) ([]byte, error) {
 	var hdr [dataHeaderSize]byte
@@ -355,7 +389,7 @@ func (s *Session) SendBatch(ctx context.Context, frames []frame.Frame) error {
 		return s.closedErr()
 	}
 	k := uint64(len(frames))
-	kp := s.current.Load()
+	kp := s.sending.Load()
 	first := kp.counter.Add(k) - k
 	if first+k > rejectAfterMessages {
 		return ErrRekeyRequired
@@ -428,6 +462,7 @@ func (s *Session) SendBatch(ctx context.Context, frames []frame.Frame) error {
 		now := s.now().UnixNano()
 		s.lastSend.Store(now)
 		s.waitingSince.CompareAndSwap(0, now)
+		s.markSent(kp)
 	}
 	if tooLarge {
 		return ErrTooLarge
@@ -637,6 +672,8 @@ func (s *Session) keepaliveLoop() {
 		}
 		now := s.now()
 		since := func(ns int64) time.Duration { return now.Sub(time.Unix(0, ns)) }
+
+		s.retireLingerIfDue(now)
 
 		if since(s.lastRecv.Load()) >= s.timers.DeadTimeout {
 			s.closeLocal(ErrTimeout)

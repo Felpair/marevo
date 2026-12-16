@@ -1,0 +1,309 @@
+package session
+
+import (
+	"testing"
+	"time"
+
+	"github.com/Felpair/marevo/internal/crypto"
+)
+
+// freshPair runs a fresh Noise_IK handshake between the env's client and
+// server static keys and returns the two matching key pairs a rekey would
+// install — cliKP for the client session, srvKP for the server session, each
+// with a new receive index. It is the out-of-band handover of §5.1 done by
+// hand, so the session-side state machine can be tested without the client
+// re-handshake / node dispatch wiring (that is increment B).
+func freshPair(t *testing.T, e *env, cliLocal, srvLocal uint32) (cliKP, srvKP *keypair) {
+	t.Helper()
+	chs, err := crypto.NewHandshake(crypto.Config{
+		Initiator: true, Prologue: prologue, Static: e.cliKey, RemoteStatic: e.srvKey.Public[:],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shs, err := crypto.NewHandshake(crypto.Config{Prologue: prologue, Static: e.srvKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg1, _, _, err := chs.WriteMessage(nil, make([]byte, initPayloadSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err = shs.ReadMessage(nil, msg1); err != nil {
+		t.Fatal(err)
+	}
+	msg2, sSend, sRecv, err := shs.WriteMessage(nil, make([]byte, respPayloadSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cSend, cRecv, err := chs.ReadMessage(nil, msg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliKP = newKeypair(cliLocal, srvLocal, cSend, cRecv)
+	srvKP = newKeypair(srvLocal, cliLocal, sSend, sRecv)
+	return cliKP, srvKP
+}
+
+// routeAndRetire wires the server index table for a pending next pair the way
+// the node dispatch will in increment B: route its index to the session, and
+// free it when linger retires.
+func routeAndRetire(e *env, srv *Session, kp *keypair) {
+	e.srv.mu.Lock()
+	e.srv.byIndex[kp.localIdx] = srv
+	e.srv.mu.Unlock()
+	prev := srv.onRetire
+	srv.onRetire = func(idx uint32) {
+		e.srv.mu.Lock()
+		if e.srv.byIndex[idx] == srv {
+			delete(e.srv.byIndex, idx)
+		}
+		e.srv.mu.Unlock()
+		if prev != nil {
+			prev(idx)
+		}
+	}
+}
+
+func waitForMsg(t *testing.T, d time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timeout after %s waiting for: %s", d, msg)
+}
+
+func mustRecvData(t *testing.T, s *Session, want string) {
+	t.Helper()
+	ctx := ctxT(t)
+	for {
+		f, err := s.Recv(ctx)
+		if err != nil {
+			t.Fatalf("recv %q: %v", want, err)
+		}
+		if string(f.Payload) == want {
+			return
+		}
+		// A stray data frame from earlier is unexpected in these tests.
+		t.Fatalf("got %q, want %q", f.Payload, want)
+	}
+}
+
+// TestRekeySeamlessHandover drives a rekey mid-stream and asserts both sides
+// switch to the new keys, promote, retire the old pair, and keep carrying
+// data across the switch with no loss (§10, §11.1).
+func TestRekeySeamlessHandover(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, _ := e.dial(t, e.clientCfg(), nil)
+	srv, err := e.srv.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Baseline on the original keys.
+	if err := cli.Send(ctx, data(1, "pre")); err != nil {
+		t.Fatal(err)
+	}
+	mustRecvData(t, srv, "pre")
+
+	oldCliIdx := cli.current.Load().localIdx
+	oldSrvIdx := srv.current.Load().localIdx
+	cliKP, srvKP := freshPair(t, e, oldCliIdx^0x5a5a5a5a, oldSrvIdx^0x5a5a5a5a)
+
+	cli.rekeyLinger = 150 * time.Millisecond
+	srv.rekeyLinger = 150 * time.Millisecond
+	routeAndRetire(e, srv, srvKP)
+
+	srv.beginNextResponder(srvKP)
+	if !cli.beginNextInitiator(cliKP) {
+		t.Fatal("beginNextInitiator rejected on a fresh session")
+	}
+
+	// Client is the initiator: it switched sending to next immediately.
+	if cli.sending.Load() != cliKP {
+		t.Fatal("initiator did not switch sending to next at begin")
+	}
+	// Responder has not switched yet (no packet on next received).
+	if srv.sending.Load() == srvKP {
+		t.Fatal("responder switched sending before receiving on next")
+	}
+
+	// Client → server on the new keys; the server must open it under next and
+	// switch its send to next.
+	if err := cli.Send(ctx, data(1, "afterA")); err != nil {
+		t.Fatal(err)
+	}
+	mustRecvData(t, srv, "afterA")
+	if srv.sending.Load() != srvKP {
+		t.Fatal("responder did not switch sending after receiving on next")
+	}
+
+	// Server → client on the new keys completes promotion on both sides.
+	if err := srv.Send(ctx, data(1, "afterB")); err != nil {
+		t.Fatal(err)
+	}
+	mustRecvData(t, cli, "afterB")
+
+	waitForMsg(t, 2*time.Second, func() bool {
+		return cli.current.Load() == cliKP && srv.current.Load() == srvKP
+	}, "both sides promote next→current")
+
+	// Old pair lingers then retires on both sides; the server frees the index.
+	waitForMsg(t, 3*time.Second, func() bool {
+		return cli.linger.Load() == nil && srv.linger.Load() == nil
+	}, "linger pair retired on both sides")
+	e.srv.mu.Lock()
+	_, stillRouted := e.srv.byIndex[oldSrvIdx]
+	e.srv.mu.Unlock()
+	if stillRouted {
+		t.Fatal("server did not free the retired receive index")
+	}
+
+	// Traffic keeps flowing on the promoted keys.
+	if err := cli.Send(ctx, data(1, "post")); err != nil {
+		t.Fatal(err)
+	}
+	mustRecvData(t, srv, "post")
+	if cli.rekeying.Load() || srv.rekeying.Load() {
+		t.Fatal("rekeying flag still set after promotion")
+	}
+}
+
+// TestRekeyIdleHandover is the deadlock regression (§10, §12): a session with
+// no application data — only keepalives — must still complete the switch and
+// retire the old keys. The symmetric "switch only after receiving on next"
+// rule would hang here forever; the asymmetric rule does not.
+func TestRekeyIdleHandover(t *testing.T) {
+	timers := Timers{Keepalive: 60 * time.Millisecond, DeadTimeout: 5 * time.Second}
+	e := newEnv(t, func(c *ServerConfig) { c.Timers = timers })
+	ctx := ctxT(t)
+	cfg := e.clientCfg()
+	cfg.Timers = timers
+	cli, _ := e.dial(t, cfg, nil)
+	srv, err := e.srv.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldCliIdx := cli.current.Load().localIdx
+	oldSrvIdx := srv.current.Load().localIdx
+	cliKP, srvKP := freshPair(t, e, oldCliIdx^0x33333333, oldSrvIdx^0x33333333)
+
+	cli.rekeyLinger = 100 * time.Millisecond
+	srv.rekeyLinger = 100 * time.Millisecond
+	routeAndRetire(e, srv, srvKP)
+
+	srv.beginNextResponder(srvKP)
+	if !cli.beginNextInitiator(cliKP) {
+		t.Fatal("beginNextInitiator rejected")
+	}
+
+	// No application sends at all — keepalive traffic alone must drive it.
+	waitForMsg(t, 3*time.Second, func() bool {
+		return cli.current.Load() == cliKP && srv.current.Load() == srvKP
+	}, "idle session promotes via keepalives (deadlock regression)")
+	waitForMsg(t, 2*time.Second, func() bool {
+		return cli.linger.Load() == nil && srv.linger.Load() == nil
+	}, "idle session retires old keys")
+
+	// Session is still alive and usable after the idle handover.
+	if cli.State() != StateActive || srv.State() != StateActive {
+		t.Fatalf("session died during idle rekey: %v / %v", cli.Err(), srv.Err())
+	}
+	if err := cli.Send(ctx, data(1, "live")); err != nil {
+		t.Fatal(err)
+	}
+	mustRecvData(t, srv, "live")
+}
+
+// TestRekeyNoConcurrent asserts the one-rekey-at-a-time rule (§6): a second
+// begin while one is in flight is rejected, and is accepted again only after
+// promotion clears the rekeying flag.
+func TestRekeyNoConcurrent(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, _ := e.dial(t, e.clientCfg(), nil)
+	srv, err := e.srv.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldCliIdx := cli.current.Load().localIdx
+	oldSrvIdx := srv.current.Load().localIdx
+	cliKP, srvKP := freshPair(t, e, oldCliIdx^0x0f0f0f0f, oldSrvIdx^0x0f0f0f0f)
+	cli.rekeyLinger = 150 * time.Millisecond
+	srv.rekeyLinger = 150 * time.Millisecond
+	routeAndRetire(e, srv, srvKP)
+
+	srv.beginNextResponder(srvKP)
+	if !cli.beginNextInitiator(cliKP) {
+		t.Fatal("first begin rejected")
+	}
+	// Second init while the first is in flight must be refused.
+	other, _ := freshPair(t, e, oldCliIdx^0x11111111, oldSrvIdx^0x11111111)
+	if cli.beginNextInitiator(other) {
+		t.Fatal("second concurrent rekey was accepted")
+	}
+
+	// Complete the first rekey.
+	if err := cli.Send(ctx, data(1, "a")); err != nil {
+		t.Fatal(err)
+	}
+	mustRecvData(t, srv, "a")
+	if err := srv.Send(ctx, data(1, "b")); err != nil {
+		t.Fatal(err)
+	}
+	mustRecvData(t, cli, "b")
+	waitForMsg(t, 2*time.Second, func() bool { return !cli.rekeying.Load() }, "rekeying clears on promotion")
+
+	// A new rekey is now allowed again.
+	cliKP2, srvKP2 := freshPair(t, e, oldCliIdx^0x22222222, oldSrvIdx^0x22222222)
+	routeAndRetire(e, srv, srvKP2)
+	srv.beginNextResponder(srvKP2)
+	if !cli.beginNextInitiator(cliKP2) {
+		t.Fatal("begin rejected after the previous rekey completed")
+	}
+}
+
+// TestRekeyAbortKeepsCurrent asserts a failed/aborted rekey never drops the
+// working session (§6, §11.4): abort discards next, restores the initiator's
+// sending to current, and the session keeps carrying data.
+func TestRekeyAbortKeepsCurrent(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cli, _ := e.dial(t, e.clientCfg(), nil)
+	srv, err := e.srv.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cur := cli.current.Load()
+	oldCliIdx := cur.localIdx
+	oldSrvIdx := srv.current.Load().localIdx
+	cliKP, _ := freshPair(t, e, oldCliIdx^0x44444444, oldSrvIdx^0x44444444)
+
+	if !cli.beginNextInitiator(cliKP) {
+		t.Fatal("begin rejected")
+	}
+	if cli.sending.Load() != cliKP {
+		t.Fatal("initiator did not switch to next")
+	}
+	cli.abortRekey()
+	if cli.sending.Load() != cur {
+		t.Fatal("abort did not restore sending to current")
+	}
+	if cli.next.Load() != nil || cli.rekeying.Load() {
+		t.Fatal("abort left next or rekeying set")
+	}
+
+	// Session still works on the original keys.
+	if err := cli.Send(ctx, data(1, "stillhere")); err != nil {
+		t.Fatal(err)
+	}
+	mustRecvData(t, srv, "stillhere")
+}

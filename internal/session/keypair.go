@@ -10,16 +10,29 @@ import (
 // states, the two wire indexes, the send counter and the receive replay
 // window. The current pair lives in Session.current; rekey adds next and
 // linger as further key pairs (REKEY-SPEC.md §5.4), so the receive path
-// looks a packet's pair up by its local (receiver) index.
+// looks a packet's pair up by its local (receiver) index. Each pair has a
+// distinct local index, so one index selects exactly one pair — a single
+// AEAD open per packet, not the "try current then next" double-open the
+// spec sketched.
 //
 // Not safe for concurrent use of the non-atomic fields: window and the
-// cipher states are owned by one goroutine (the reader). counter is atomic;
-// the *keypair pointers themselves live in atomics on Session.
+// cipher states are owned by one goroutine (the reader). counter and the
+// three promotion flags are atomic; the *keypair pointers themselves live
+// in atomics on Session.
 type keypair struct {
 	send, recv          *crypto.CipherState
 	localIdx, remoteIdx uint32
 	counter             atomic.Uint64
 	window              crypto.ReplayWindow
+
+	// Promotion bookkeeping (REKEY-SPEC.md §5.1), meaningful only while this
+	// pair is the session's next. sent is set once this side has sealed a
+	// packet under it; rcvd once this side has opened one under it. A pair
+	// is promoted next→current once both are true — "sent" proves we are on
+	// it, "rcvd" proves the peer is. promoted guards the one-shot transition.
+	sent     atomic.Bool
+	rcvd     atomic.Bool
+	promoted atomic.Bool
 }
 
 func newKeypair(local, remote uint32, send, recv *crypto.CipherState) *keypair {
