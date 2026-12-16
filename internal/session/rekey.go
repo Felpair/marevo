@@ -140,6 +140,7 @@ func (s *Session) retirePairLocked(kp *keypair) {
 	if s.next.Load() == kp {
 		s.next.Store(nil)
 	}
+	s.rxLostBase.Add(s.lostOn(kp)) // keep the retired pair's loss in the total
 	kp.send.Zero()
 	kp.recv.Zero()
 	if s.onRetire != nil {

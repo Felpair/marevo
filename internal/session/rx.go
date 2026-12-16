@@ -109,6 +109,10 @@ func (b *rxBatcher) apply(j *rxJob) {
 	}
 	s.rxPackets.Add(1)
 	s.rxBytes.Add(uint64(dataHeaderSize + len(j.ct)))
+	j.kp.rxGot.Add(1)
+	if top := j.nonce + 1; top > j.kp.rxTop.Load() {
+		j.kp.rxTop.Store(top) // serial writer, so a plain store is safe
+	}
 	now := s.now().UnixNano()
 	s.lastRecv.Store(now)
 	s.waitingSince.Store(0)

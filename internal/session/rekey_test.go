@@ -270,6 +270,47 @@ func TestRekeyNoConcurrent(t *testing.T) {
 	}
 }
 
+// TestSessionLossAccounting checks the receive-loss estimate: highest counter
+// seen plus one, minus the number accepted, summed across key pairs and kept
+// across a retire.
+func TestSessionLossAccounting(t *testing.T) {
+	s := &Session{now: time.Now}
+
+	kp := newKeypair(1, 2, nil, nil)
+	s.current.Store(kp)
+	s.sending.Store(kp)
+	if got := s.Lost(); got != 0 {
+		t.Fatalf("fresh session Lost=%d, want 0", got)
+	}
+
+	// Saw counters up to 9 (top=10) but accepted only 8 → 2 lost.
+	kp.rxTop.Store(10)
+	kp.rxGot.Store(8)
+	if got := s.Lost(); got != 2 {
+		t.Fatalf("Lost=%d, want 2", got)
+	}
+
+	// Accepting everything up to the top clears the gap.
+	kp.rxGot.Store(10)
+	if got := s.Lost(); got != 0 {
+		t.Fatalf("Lost=%d after full catch-up, want 0", got)
+	}
+
+	// A retired pair's loss carries into the base so a rekey does not reset it.
+	// Model the post-promotion layout: a fresh current, the old pair lingering.
+	kp.rxGot.Store(7) // 3 lost on the retiring pair
+	fresh := newKeypair(5, 6, nil, nil)
+	s.current.Store(fresh)
+	s.sending.Store(fresh)
+	s.rekeyMu.Lock()
+	s.linger.Store(kp)
+	s.retirePairLocked(kp)
+	s.rekeyMu.Unlock()
+	if got := s.Lost(); got != 3 {
+		t.Fatalf("Lost=%d after retire, want 3 carried in base", got)
+	}
+}
+
 // TestRekeyAbortKeepsCurrent asserts a failed/aborted rekey never drops the
 // working session (§6, §11.4): abort discards next, restores the initiator's
 // sending to current, and the session keeps carrying data.

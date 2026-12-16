@@ -25,6 +25,7 @@ import (
 	_ "github.com/Felpair/marevo/internal/obfs/builtin"
 	"github.com/Felpair/marevo/internal/obfs/profile"
 	"github.com/Felpair/marevo/internal/session"
+	"github.com/Felpair/marevo/internal/status"
 	"github.com/Felpair/marevo/internal/transport"
 	"github.com/Felpair/marevo/internal/tun"
 )
@@ -109,7 +110,14 @@ func run(log *slog.Logger, cfg config.Client) error {
 	}
 
 	c := &client{}
-	if err := metrics.Serve(log, cfg.Observability.MetricsListen, c.registry(dev)); err != nil {
+	obsStart := time.Now()
+	statusRoutes := []metrics.Route{
+		{Path: "/status", Handler: status.Page()},
+		{Path: "/status.json", Handler: status.JSON(func() status.Snapshot {
+			return c.statusSnapshot(cfg.Observability.ID(), cfg.Server, cfg.Transport, obsStart)
+		})},
+	}
+	if err := metrics.Serve(log, cfg.Observability.MetricsListen, c.registry(dev, cfg.Observability.ID()), statusRoutes...); err != nil {
 		return fmt.Errorf("metrics: %w", err)
 	}
 
@@ -322,7 +330,30 @@ func sessionToTun(ctx context.Context, log *slog.Logger, s *session.Session, dev
 
 // registry: the session counters belong to the current connection and
 // start from zero after a reconnect.
-func (c *client) registry(dev tun.Device) *metrics.Registry {
+// statusSnapshot describes the current upstream session for the /status page.
+func (c *client) statusSnapshot(nodeID, server, transport string, start time.Time) status.Snapshot {
+	snap := status.Snapshot{
+		NodeID: nodeID, Role: "client", Version: version,
+		UptimeSeconds: time.Since(start).Seconds(),
+	}
+	if s := c.cur.Load(); s != nil {
+		st := s.Stats()
+		name := server
+		if name == "" {
+			name = "node"
+		}
+		snap.Sessions = append(snap.Sessions, status.Peer{
+			Name: name, Transport: transport, AgeSeconds: st.Age.Seconds(),
+			RxBytes: st.RxBytes, TxBytes: st.TxBytes,
+			RxPackets: st.RxPackets, TxPackets: st.TxPackets,
+			RTTMillis: float64(st.RTT.Microseconds()) / 1000,
+			Lost:      st.Lost, Invalid: st.Invalid, Replayed: st.Replayed,
+		})
+	}
+	return snap
+}
+
+func (c *client) registry(dev tun.Device, nodeID string) *metrics.Registry {
 	r := metrics.NewRegistry()
 	start := float64(time.Now().Unix())
 	stats := func() session.Stats {
@@ -336,7 +367,7 @@ func (c *client) registry(dev tun.Device) *metrics.Registry {
 		if o := c.udpOpts.Load(); o != nil {
 			udp = o.String()
 		}
-		e(1, "version", version, "role", "client", "udp", udp, "tun_offload", fmt.Sprint(dev.Offload()))
+		e(1, "version", version, "role", "client", "node_id", nodeID, "udp", udp, "tun_offload", fmt.Sprint(dev.Offload()))
 	})
 	r.Gauge("marevo_start_time_seconds", "Unix time the process started.", func() float64 { return start })
 	r.Gauge("marevo_client_connected", "1 while a session with the node is up.", func() float64 {
@@ -352,6 +383,8 @@ func (c *client) registry(dev tun.Device) *metrics.Registry {
 	r.Counter("marevo_replayed_packets_total", "Repeated or too old packets.", func() float64 { return float64(stats().Replayed) })
 	r.Counter("marevo_dropped_frames_total", "Frames dropped because the TUN writer was too slow.", func() float64 { return float64(stats().DroppedFrames) })
 	r.Gauge("marevo_rtt_seconds", "Last measured round-trip time to the node.", func() float64 { return stats().RTT.Seconds() })
+	r.Counter("marevo_rx_lost_packets_total", "Estimated packets never delivered in the current session (gaps past the replay window).", func() float64 { return float64(stats().Lost) })
+	r.Gauge("marevo_session_age_seconds", "How long the current session has been up.", func() float64 { return stats().Age.Seconds() })
 	if d, ok := dev.(interface{ Malformed() uint64 }); ok {
 		r.Counter("marevo_tun_malformed_total", "Packets from the kernel that could not be parsed.",
 			func() float64 { return float64(d.Malformed()) })

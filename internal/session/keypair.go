@@ -25,6 +25,14 @@ type keypair struct {
 	counter             atomic.Uint64
 	window              crypto.ReplayWindow
 
+	// Receive-loss accounting, updated serially by the reader. rxTop is the
+	// highest accepted counter plus one (0 = none accepted), rxGot the count
+	// of accepted packets. Counters are per key pair and gap-free at the
+	// sender, so (rxTop - rxGot) is packets never delivered — loss, plus any
+	// reorder past the replay window. Summed across pairs in Session.Lost.
+	rxTop atomic.Uint64
+	rxGot atomic.Uint64
+
 	// Promotion bookkeeping (REKEY-SPEC.md §5.1), meaningful only while this
 	// pair is the session's next. sent is set once this side has sealed a
 	// packet under it; rcvd once this side has opened one under it. A pair

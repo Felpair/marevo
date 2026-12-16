@@ -48,6 +48,20 @@ type Egress struct {
 type Observability struct {
 	MetricsListen string `toml:"metrics_listen"`
 	PprofListen   string `toml:"pprof_listen"`
+	// NodeID labels this process in the marevo_build_info metric, so a
+	// multi-node Prometheus can tell instances apart. Empty: the hostname.
+	NodeID string `toml:"node_id"`
+}
+
+// ID returns the configured node id, or the hostname when unset.
+func (o Observability) ID() string {
+	if o.NodeID != "" {
+		return o.NodeID
+	}
+	if h, err := os.Hostname(); err == nil && h != "" {
+		return h
+	}
+	return "unknown"
 }
 
 // NodeH2 is the node's HTTP/2 listener (ADR-0004). Empty Listen: off.

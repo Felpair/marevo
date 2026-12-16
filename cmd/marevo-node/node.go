@@ -29,6 +29,7 @@ import (
 	_ "github.com/Felpair/marevo/internal/obfs/builtin"
 	"github.com/Felpair/marevo/internal/obfs/profile"
 	"github.com/Felpair/marevo/internal/session"
+	"github.com/Felpair/marevo/internal/status"
 	"github.com/Felpair/marevo/internal/transport"
 	"github.com/Felpair/marevo/internal/tun"
 )
@@ -66,6 +67,48 @@ type node struct {
 	reloadOK, reloadFailed atomic.Uint64
 	h2OK, h2Failed         atomic.Uint64
 	streamOK, streamFailed atomic.Uint64
+	h2Rej, streamRej       rejReasons
+}
+
+// rejReasons counts rejected handshakes on one transport by reason, so a
+// failing client is visible without reading logs. The UDP path keeps its own
+// per-reason counters in session.Server; this covers h2 and stream, which
+// otherwise only had a single error total.
+type rejReasons struct {
+	unknownKey, clockSkew, timeout, malformed, obfs atomic.Uint64
+}
+
+// note categorizes a Noise handshake error from session.Respond.
+func (c *rejReasons) note(err error) {
+	switch {
+	case errors.Is(err, session.ErrNotAuthorized):
+		c.unknownKey.Add(1)
+	case errors.Is(err, session.ErrClockSkew):
+		c.clockSkew.Add(1)
+	case errors.Is(err, context.DeadlineExceeded):
+		c.timeout.Add(1)
+	default:
+		c.malformed.Add(1)
+	}
+}
+
+// emit writes the counters as labeled series for one transport.
+func (c *rejReasons) emit(e metrics.Emit, transport string) {
+	e(float64(c.unknownKey.Load()), "transport", transport, "reason", "unknown_key")
+	e(float64(c.clockSkew.Load()), "transport", transport, "reason", "clock_skew")
+	e(float64(c.timeout.Load()), "transport", transport, "reason", "timeout")
+	e(float64(c.malformed.Load()), "transport", transport, "reason", "malformed")
+	e(float64(c.obfs.Load()), "transport", transport, "reason", "obfs")
+}
+
+// totals sums the reasons into a reason→count map, skipping zeros.
+func (c *rejReasons) totals(into map[string]uint64) {
+	for reason, v := range map[string]uint64{
+		"unknown_key": c.unknownKey.Load(), "clock_skew": c.clockSkew.Load(),
+		"timeout": c.timeout.Load(), "malformed": c.malformed.Load(), "obfs": c.obfs.Load(),
+	} {
+		into[reason] += v
+	}
 }
 
 func (n *node) authorize(k session.PeerKey) bool {
@@ -172,7 +215,14 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 		log.Info("stream listening", "addr", n.stream.Addr(), "obfuscator", so.Name())
 	}
 
-	if err := metrics.Serve(log, cfg.Observability.MetricsListen, n.registry(udp)); err != nil {
+	obsStart := time.Now()
+	statusRoutes := []metrics.Route{
+		{Path: "/status", Handler: status.Page()},
+		{Path: "/status.json", Handler: status.JSON(func() status.Snapshot {
+			return n.statusSnapshot(cfg.Observability.ID(), obsStart)
+		})},
+	}
+	if err := metrics.Serve(log, cfg.Observability.MetricsListen, n.registry(udp, cfg.Observability.ID()), statusRoutes...); err != nil {
 		return fmt.Errorf("metrics: %w", err)
 	}
 
@@ -363,6 +413,7 @@ func (n *node) h2Loop(ctx context.Context) {
 			}
 			if err != nil {
 				n.h2Failed.Add(1)
+				n.h2Rej.note(err)
 				link.Close()
 				n.log.Debug("h2 handshake failed", "from", addr, "err", err)
 				return
@@ -391,6 +442,7 @@ func (n *node) streamLoop(ctx context.Context) {
 			wc, werr := n.sobf.Server(ctx, conn)
 			if werr != nil {
 				n.streamFailed.Add(1)
+				n.streamRej.obfs.Add(1)
 				conn.Close()
 				n.log.Debug("stream obfs handshake failed", "from", addr, "err", werr)
 				return
@@ -411,6 +463,7 @@ func (n *node) streamLoop(ctx context.Context) {
 			}
 			if err != nil {
 				n.streamFailed.Add(1)
+				n.streamRej.note(err)
 				link.Close()
 				n.log.Debug("stream handshake failed", "from", addr, "err", err)
 				return
@@ -533,7 +586,50 @@ func (n *node) tunToSessions(ctx context.Context, batch int) error {
 // registry describes everything /metrics shows. All values are read at
 // scrape time. Per-peer counters belong to the current session and start
 // from zero when a client reconnects; Prometheus rate() handles that.
-func (n *node) registry(udp transport.UDPOptions) *metrics.Registry {
+// statusSnapshot gathers the live sessions for the /status page.
+func (n *node) statusSnapshot(nodeID string, start time.Time) status.Snapshot {
+	snap := status.Snapshot{
+		NodeID: nodeID, Role: "node", Version: version,
+		UptimeSeconds: time.Since(start).Seconds(),
+	}
+	for _, rt := range n.router.snapshot() {
+		st := rt.s.Stats()
+		snap.Sessions = append(snap.Sessions, status.Peer{
+			Name: rt.peer.Name, Transport: rt.via, AgeSeconds: st.Age.Seconds(),
+			RxBytes: st.RxBytes, TxBytes: st.TxBytes,
+			RxPackets: st.RxPackets, TxPackets: st.TxPackets,
+			RTTMillis: float64(st.RTT.Microseconds()) / 1000,
+			Lost:      st.Lost, Invalid: st.Invalid, Replayed: st.Replayed,
+		})
+	}
+	snap.Rejects = n.rejectTotals()
+	return snap
+}
+
+// rejectTotals aggregates handshake rejects across all transports by reason,
+// most frequent first, skipping zeros.
+func (n *node) rejectTotals() []status.RejectStat {
+	by := map[string]uint64{}
+	if n.srv != nil {
+		st := n.srv.Stats()
+		by["malformed"] += st.HandshakesBad
+		by["unknown_key"] += st.HandshakesUnknownKey
+		by["clock_skew"] += st.HandshakesClockSkew
+		by["replay"] += st.HandshakesReplay
+	}
+	n.h2Rej.totals(by)
+	n.streamRej.totals(by)
+	out := make([]status.RejectStat, 0, len(by))
+	for reason, count := range by {
+		if count > 0 {
+			out = append(out, status.RejectStat{Reason: reason, Count: count})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Count > out[j].Count })
+	return out
+}
+
+func (n *node) registry(udp transport.UDPOptions, nodeID string) *metrics.Registry {
 	r := metrics.NewRegistry()
 	start := float64(time.Now().Unix())
 	r.GaugeVec("marevo_build_info", "Version and active data path features.", func(e metrics.Emit) {
@@ -541,7 +637,7 @@ func (n *node) registry(udp transport.UDPOptions) *metrics.Registry {
 		if n.conn != nil {
 			udpInfo = n.conn.Options().String()
 		}
-		e(1, "version", version, "role", "node", "udp", udpInfo, "h2", fmt.Sprint(n.h2 != nil),
+		e(1, "version", version, "role", "node", "node_id", nodeID, "udp", udpInfo, "h2", fmt.Sprint(n.h2 != nil),
 			"tun_offload", fmt.Sprint(n.dev.Offload()))
 	})
 	r.Gauge("marevo_start_time_seconds", "Unix time the process started.", func() float64 { return start })
@@ -567,6 +663,18 @@ func (n *node) registry(udp transport.UDPOptions) *metrics.Registry {
 		e(float64(st.HandshakesUnknownKey), "result", "unknown_key")
 		e(float64(st.HandshakesClockSkew), "result", "clock_skew")
 		e(float64(st.HandshakesReplay), "result", "replay")
+	})
+	r.CounterVec("marevo_handshake_rejected_total", "Rejected handshakes by transport and reason, across udp, h2 and stream.", func(e metrics.Emit) {
+		var st session.ServerStats
+		if n.srv != nil {
+			st = n.srv.Stats()
+		}
+		e(float64(st.HandshakesBad), "transport", "udp", "reason", "malformed")
+		e(float64(st.HandshakesUnknownKey), "transport", "udp", "reason", "unknown_key")
+		e(float64(st.HandshakesClockSkew), "transport", "udp", "reason", "clock_skew")
+		e(float64(st.HandshakesReplay), "transport", "udp", "reason", "replay")
+		n.h2Rej.emit(e, "h2")
+		n.streamRej.emit(e, "stream")
 	})
 	r.Counter("marevo_unknown_session_packets_total", "UDP data packets for a session the node does not have.",
 		func() float64 {
@@ -612,6 +720,8 @@ func (n *node) registry(udp transport.UDPOptions) *metrics.Registry {
 	perPeer("marevo_peer_replayed_packets_total", "Repeated or too old packets.", func(s session.Stats) float64 { return float64(s.Replayed) }, false)
 	perPeer("marevo_peer_dropped_frames_total", "Frames dropped because the TUN writer was too slow.", func(s session.Stats) float64 { return float64(s.DroppedFrames) }, false)
 	perPeer("marevo_peer_rtt_seconds", "Last measured round-trip time.", func(s session.Stats) float64 { return s.RTT.Seconds() }, true)
+	perPeer("marevo_peer_rx_lost_packets_total", "Estimated packets never delivered from the client (gaps past the replay window).", func(s session.Stats) float64 { return float64(s.Lost) }, false)
+	perPeer("marevo_peer_session_age_seconds", "How long the current session has been up.", func(s session.Stats) float64 { return s.Age.Seconds() }, true)
 
 	if d, ok := n.dev.(interface{ Malformed() uint64 }); ok {
 		r.Counter("marevo_tun_malformed_total", "Packets from the kernel that could not be parsed.",

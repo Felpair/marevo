@@ -144,9 +144,16 @@ func (r *Registry) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	}
 }
 
-// Serve exposes /metrics on addr in the background. Empty addr: no-op.
-// Listen on localhost or a management network: the metrics name clients.
-func Serve(log *slog.Logger, addr string, r *Registry) error {
+// Route is an extra HTTP handler mounted alongside /metrics by Serve.
+type Route struct {
+	Path    string
+	Handler http.Handler
+}
+
+// Serve exposes /metrics on addr in the background, plus any extra routes.
+// Empty addr: no-op. Listen on localhost or a management network: the metrics
+// (and any status route) name clients.
+func Serve(log *slog.Logger, addr string, r *Registry, extra ...Route) error {
 	if addr == "" {
 		return nil
 	}
@@ -156,6 +163,9 @@ func Serve(log *slog.Logger, addr string, r *Registry) error {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", r)
+	for _, rt := range extra {
+		mux.Handle(rt.Path, rt.Handler)
+	}
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

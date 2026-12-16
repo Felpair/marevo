@@ -122,6 +122,9 @@ type Session struct {
 	rekeying    atomic.Bool  // a rekey is in flight (set at begin, cleared on promote/abort)
 	lingerUntil atomic.Int64 // unix-nanos the linger pair is retired at; 0 = none
 	rekeyLinger time.Duration
+	// rxLostBase carries forward the receive-loss of retired key pairs, so a
+	// rekey does not reset the session's Lost count (§5.2 retire).
+	rxLostBase atomic.Uint64
 	// onRetire, if set, is called with a retired pair's local index when
 	// linger ends, so the node can free it from its index table. Both sides
 	// allocate a receive index per pair, so both retire one (§5.2).
@@ -158,10 +161,11 @@ type Session struct {
 	arena   []byte
 	touched bool // already listed for flushing in the current server batch
 
-	leftover []frame.Frame // Recv: rest of the batch being handed out
-	lastRecv atomic.Int64
-	lastSend atomic.Int64
-	lastPing atomic.Int64
+	leftover    []frame.Frame // Recv: rest of the batch being handed out
+	connectedAt int64         // unix-nanos the session became active, for uptime
+	lastRecv    atomic.Int64
+	lastSend    atomic.Int64
+	lastPing    atomic.Int64
 	// waitingSince is the time of the first send not followed by any
 	// received packet; 0 when the peer has answered.
 	waitingSince atomic.Int64
@@ -216,6 +220,7 @@ func newSession(p sessionParams) *Session {
 	s.current.Store(kp)
 	s.sending.Store(kp)
 	now := s.now().UnixNano()
+	s.connectedAt = now
 	s.lastRecv.Store(now)
 	s.lastSend.Store(now)
 	s.state.Store(int32(StateActive))
@@ -279,13 +284,43 @@ func (s *Session) findKeypair(idx uint32) *keypair {
 func (s *Session) RTT() time.Duration    { return time.Duration(s.rtt.Load()) }
 func (s *Session) DroppedFrames() uint64 { return s.dropped.Load() }
 
+// Age is how long the session has been up.
+func (s *Session) Age() time.Duration {
+	return s.now().Sub(time.Unix(0, s.connectedAt))
+}
+
+// lostOn estimates packets never delivered on a key pair: the highest counter
+// seen plus one, minus the number accepted. Zero before any packet arrives.
+func (s *Session) lostOn(kp *keypair) uint64 {
+	if kp == nil {
+		return 0
+	}
+	top := kp.rxTop.Load()
+	if top == 0 {
+		return 0
+	}
+	if got := kp.rxGot.Load(); top > got {
+		return top - got
+	}
+	return 0
+}
+
+// Lost is the session's estimated receive loss across all its key pairs,
+// including retired ones.
+func (s *Session) Lost() uint64 {
+	return s.rxLostBase.Load() + s.lostOn(s.current.Load()) +
+		s.lostOn(s.next.Load()) + s.lostOn(s.linger.Load())
+}
+
 // Stats is a snapshot of a session's counters.
 type Stats struct {
 	RxPackets, RxBytes uint64
 	TxPackets, TxBytes uint64
 	Invalid, Replayed  uint64
+	Lost               uint64
 	DroppedFrames      uint64
 	RTT                time.Duration
+	Age                time.Duration
 }
 
 // Stats returns the current counters; safe from any goroutine.
@@ -294,7 +329,9 @@ func (s *Session) Stats() Stats {
 		RxPackets: s.rxPackets.Load(), RxBytes: s.rxBytes.Load(),
 		TxPackets: s.txPackets.Load(), TxBytes: s.txBytes.Load(),
 		Invalid: s.invalid.Load(), Replayed: s.replayed.Load(),
+		Lost:          s.Lost(),
 		DroppedFrames: s.dropped.Load(), RTT: s.RTT(),
+		Age: s.Age(),
 	}
 }
 func (s *Session) Props() transport.LinkProps { return s.link.Props() }
