@@ -34,6 +34,7 @@ cert_file = ""              # PEM chain, e.g. /etc/letsencrypt/live/example.org/
 key_file = ""               # PEM key
 path = "/"                  # tunnel path
 cookie_name = "sid"
+knock_secret = ""           # shared passphrase (must match client); empty = knock derived from public key (no real hiding)
 cover = ""                  # your site, e.g. "http://127.0.0.1:8080"; empty = 404
 
 # Plain-TCP stream transport (carries obfs4 via [obfs].stream). Empty: off.

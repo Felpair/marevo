@@ -18,6 +18,7 @@ url = "https://example.org/"   # node's h2 listener and path
 ca_file = ""                   # extra CA for a self-signed node certificate
 server_name = ""               # TLS name; default: the URL's host
 cookie_name = "sid"
+knock_secret = ""              # shared passphrase (must match node); empty = weak key-derived knock
 
 [tunnel]
 name = "marevo0"

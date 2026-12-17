@@ -72,6 +72,11 @@ type NodeH2 struct {
 	KeyFile    string `toml:"key_file"`    // PEM private key
 	Path       string `toml:"path"`        // tunnel path, default "/"
 	CookieName string `toml:"cookie_name"` // knock cookie, default "sid"
+	// KnockSecret is a shared passphrase (same on client and node) that keys
+	// the knock token, hiding the H2 endpoint from scanners. Empty falls back
+	// to a secret derived from the node's public key, which is NOT secret —
+	// set this for the knock to actually hide the endpoint.
+	KnockSecret string `toml:"knock_secret"`
 	// Cover is the operator's own site that every non-tunnel request is
 	// proxied to, e.g. "http://127.0.0.1:8080". Empty: plain 404.
 	Cover string `toml:"cover"`
@@ -90,6 +95,9 @@ type ClientH2 struct {
 	CAFile     string `toml:"ca_file"`     // extra CA (self-signed node); empty: system roots
 	ServerName string `toml:"server_name"` // TLS name, default: the URL's host
 	CookieName string `toml:"cookie_name"` // default "sid"
+	// KnockSecret must match the node's; empty falls back to the public-key
+	// derived secret (not secret — see NodeH2.KnockSecret).
+	KnockSecret string `toml:"knock_secret"`
 }
 
 // Peer is one client allowed to connect to a node.

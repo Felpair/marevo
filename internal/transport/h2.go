@@ -48,11 +48,27 @@ const (
 	knockWindow = 30 * time.Second
 )
 
-// SecretFromKey derives the shared knock secret from the node's static
-// public key, so both sides agree without extra configuration.
+// SecretFromKey derives a knock secret from the node's static public key, so
+// both sides agree with no extra configuration. NOTE: the node's public key
+// is not secret — anyone who knows it (and this public algorithm) can compute
+// the same knock token, so this does not actually hide the H2 endpoint from a
+// scanner that has the key. It is a zero-config fallback only; configure a
+// real shared secret with SecretFromPassphrase for endpoint hiding to mean
+// anything.
 func SecretFromKey(serverPublicKey []byte) []byte {
 	m := hmac.New(sha256.New, []byte("marevo/h2/knock/v1"))
 	m.Write(serverPublicKey)
+	return m.Sum(nil)
+}
+
+// SecretFromPassphrase derives a 32-byte knock secret from an operator-chosen
+// passphrase shared out of band by client and node, independent of the Noise
+// keys. This is the knock secret that actually hides the endpoint: it is not
+// derivable from any public value. Normalizing through HMAC lets the operator
+// use a short passphrase safely.
+func SecretFromPassphrase(passphrase string) []byte {
+	m := hmac.New(sha256.New, []byte("marevo/h2/knock/secret/v1"))
+	m.Write([]byte(passphrase))
 	return m.Sum(nil)
 }
 

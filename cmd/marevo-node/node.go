@@ -192,6 +192,9 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 		defer n.srv.Close()
 	}
 	if cfg.H2.Listen != "" {
+		if cfg.H2.KnockSecret == "" {
+			log.Warn("h2 knock_secret not set: endpoint-hiding token is derived from the public key and offers no protection against a scanner that has it; set [h2] knock_secret on client and node")
+		}
 		if n.h2, err = listenH2(cfg.H2, key); err != nil {
 			return fmt.Errorf("h2: %w", err)
 		}
@@ -489,9 +492,14 @@ func listenH2(c config.NodeH2, key crypto.KeyPair) (*transport.H2Server, error) 
 		}
 		fallback = httputil.NewSingleHostReverseProxy(u)
 	}
+	var knock []byte
+	if c.KnockSecret != "" {
+		knock = transport.SecretFromPassphrase(c.KnockSecret)
+	}
 	return transport.ListenH2(c.Listen, transport.H2ServerConfig{
 		TLS:        &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
 		ServerKey:  key.Public[:],
+		Secret:     knock,
 		Path:       c.Path,
 		CookieName: c.CookieName,
 		Fallback:   fallback,

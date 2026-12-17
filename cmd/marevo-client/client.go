@@ -166,8 +166,13 @@ func run(log *slog.Logger, cfg config.Client) error {
 	}
 	dial := func() (transport.Link, error) {
 		if cfg.Transport == "h2" {
+			var knock []byte
+			if cfg.H2.KnockSecret != "" {
+				knock = transport.SecretFromPassphrase(cfg.H2.KnockSecret)
+			}
 			link, err := transport.DialH2(ctx, transport.H2ClientConfig{
 				URL: res.H2URL.String(), TLS: h2tls, ServerKey: res.ServerKey[:],
+				Secret:     knock,
 				CookieName: cfg.H2.CookieName, DialAddr: nodeAddr.String(),
 			})
 			if err != nil {
