@@ -184,9 +184,8 @@ func (s *Session) onRekeyResp(pkt []byte) {
 	kp := newKeypair(cr.local, remote, send, recv)
 	cr.hs = nil
 	if !s.beginNextInitiator(kp) {
-		// An overlap is somehow already running; drop this pair.
-		kp.send.Zero()
-		kp.recv.Zero()
+		// An overlap is somehow already running; drop this pair. It was never
+		// installed, so letting the reference go is enough (GC reclaims it).
 		cr.fail(s.now())
 		return
 	}

@@ -298,39 +298,3 @@ func TestDatagramOutOfOrder(t *testing.T) {
 		}
 	}
 }
-
-func TestCipherStateZero(t *testing.T) {
-	iSend, _, _, rRecv := pair(t)
-	ct, err := iSend.Encrypt(nil, nil, []byte("hello"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rRecv.Decrypt(nil, nil, ct); err != nil {
-		t.Fatal(err)
-	}
-
-	rRecv.Zero()
-	if rRecv.HasKey() {
-		t.Fatal("HasKey true after Zero")
-	}
-	if got := rRecv.Nonce(); got != 0 {
-		t.Fatalf("Nonce after Zero = %d, want 0", got)
-	}
-	if _, err := rRecv.Decrypt(nil, nil, ct); !errors.Is(err, ErrNoKey) {
-		t.Fatalf("Decrypt after Zero: %v, want ErrNoKey", err)
-	}
-	if _, err := rRecv.Encrypt(nil, nil, []byte("x")); !errors.Is(err, ErrNoKey) {
-		t.Fatalf("Encrypt after Zero: %v, want ErrNoKey", err)
-	}
-	if _, err := rRecv.DecryptWithNonce(nil, 0, nil, ct); !errors.Is(err, ErrNoKey) {
-		t.Fatalf("DecryptWithNonce after Zero: %v, want ErrNoKey", err)
-	}
-
-	// Double Zero and nil receiver are safe.
-	rRecv.Zero()
-	var nilCS *CipherState
-	nilCS.Zero()
-	if nilCS.HasKey() {
-		t.Fatal("nil HasKey true")
-	}
-}

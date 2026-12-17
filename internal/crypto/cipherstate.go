@@ -170,26 +170,3 @@ func (c *CipherState) Rekey() error {
 	c.n = n
 	return nil
 }
-
-// Zero wipes the key material and resets the nonce counter.
-//
-// The cipher.AEAD returned by x/crypto/chacha20poly1305 holds the key
-// internally and exposes no way to clear it (a known crypto/cipher
-// limitation, same as crypto/tls and crypto/ssh). Zero therefore drops the
-// reference (c.aead = nil); the key bytes become unreachable and are
-// overwritten the next time the GC reuses that memory, but not synchronously
-// here. Reaching past cipher.AEAD would require unsafe and chacha20poly1305
-// internals — out of scope.
-//
-// After Zero, HasKey reports false and Encrypt, Decrypt, EncryptWithNonce and
-// DecryptWithNonce all return ErrNoKey. The state must not be used again
-// except for a fresh initializeKey (via split, Rekey, or a new handshake).
-//
-// Zero is safe on a nil receiver.
-func (c *CipherState) Zero() {
-	if c == nil {
-		return
-	}
-	c.aead = nil
-	c.n = 0
-}

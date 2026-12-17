@@ -126,7 +126,10 @@ func TestValidate(t *testing.T) {
 		`name="x"` + "\n" + `mtu=-1`,
 		`name="x"` + "\n" + `[[size.c2s.bucket]]` + "\n" + `upto=5000` + "\n" + `weight=1`, // > mtu
 		`name="x"` + "\n" + `[[size.c2s.bucket]]` + "\n" + `upto=80` + "\n" + `weight=-1`,  // neg weight
+		`name="x"` + "\n" + `[[size.c2s.bucket]]` + "\n" + `upto=80` + "\n" + `weight=nan`, // NaN weight
+		`name="x"` + "\n" + `[[size.c2s.bucket]]` + "\n" + `upto=80` + "\n" + `weight=inf`, // Inf weight
 		`name="x"` + "\n" + `[iat.c2s]` + "\n" + `quantiles_ms=[4.0, 1.0]`,                 // not ascending
+		`name="x"` + "\n" + `[iat.c2s]` + "\n" + `quantiles_ms=[nan]`,                      // NaN quantile
 	}
 	for i, src := range bad {
 		if _, err := Decode([]byte(src)); err == nil {

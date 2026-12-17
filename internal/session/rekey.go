@@ -144,8 +144,13 @@ func (s *Session) retirePairLocked(kp *keypair) {
 		s.next.Store(nil)
 	}
 	s.rxLostBase.Add(s.lostOn(kp)) // keep the retired pair's loss in the total
-	kp.send.Zero()
-	kp.recv.Zero()
+	// Drop the pair by releasing the pointer only — never mutate its
+	// CipherStates here. The receive path (a different goroutine) may still
+	// hold this *keypair for a packet already in a decrypt batch; zeroizing
+	// the AEAD from this goroutine would be a data race against that decrypt.
+	// Once no goroutine references the pair, the GC reclaims its keys; Go
+	// cannot wipe the key bytes inside the AEAD anyway, so a reference drop
+	// is exactly as final as an explicit zero, and race-free.
 	if s.onRetire != nil {
 		s.onRetire(kp.localIdx)
 	}

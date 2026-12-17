@@ -1,6 +1,7 @@
 package session
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -330,6 +331,50 @@ func TestClientRekeyEndToEnd(t *testing.T) {
 	if cli.State() != StateActive || srv.State() != StateActive {
 		t.Fatalf("session not active after rekey: %v / %v", cli.Err(), srv.Err())
 	}
+}
+
+// TestRekeyRetireNoRaceWithDecrypt guards the fix for the retire/decrypt data
+// race: retiring a linger pair must not mutate its CipherState while the
+// receive path may still be decrypting a packet under it. Run under -race.
+func TestRekeyRetireNoRaceWithDecrypt(t *testing.T) {
+	e := newEnv(t, nil)
+	cliKP, srvKP := freshPair(t, e, 0x1001, 0x2002)
+
+	// A packet sealed by the client that the server opens under srvKP.recv.
+	var hdr [dataHeaderSize]byte
+	putDataHeader(hdr[:], srvKP.localIdx, 0)
+	ct, err := cliKP.send.EncryptWithNonce(nil, 0, hdr[:], []byte("in-flight"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Minimal session holding srvKP as a linger pair already past its window.
+	s := &Session{now: time.Now}
+	s.linger.Store(srvKP)
+	s.lingerUntil.Store(time.Now().Add(-time.Second).UnixNano())
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	// Receiver: keep decrypting under the linger pair (the reader goroutine).
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 2000; i++ {
+			if _, err := srvKP.recv.DecryptWithNonce(nil, 0, hdr[:], ct); err != nil {
+				t.Errorf("decrypt failed during concurrent retire: %v", err)
+				return
+			}
+		}
+	}()
+	// Keepalive goroutine: retire the linger pair concurrently.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 2000; i++ {
+			s.retireLingerIfDue(time.Now())
+			s.linger.Store(srvKP) // re-arm so retire keeps exercising the path
+			s.lingerUntil.Store(time.Now().Add(-time.Second).UnixNano())
+		}
+	}()
+	wg.Wait()
 }
 
 // TestSessionLossAccounting checks the receive-loss estimate: highest counter

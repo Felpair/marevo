@@ -16,6 +16,7 @@ package profile
 
 import (
 	"fmt"
+	"math"
 	"sort"
 
 	"github.com/BurntSushi/toml"
@@ -187,6 +188,9 @@ func (d SizeDist) validate(where string, mtu int) error {
 		if b.UpTo <= 0 || b.UpTo > mtu {
 			return fmt.Errorf("%s bucket %d: upto=%d out of range 1..%d", where, i, b.UpTo, mtu)
 		}
+		if math.IsNaN(b.Weight) || math.IsInf(b.Weight, 0) {
+			return fmt.Errorf("%s bucket %d: weight must be finite, got %g", where, i, b.Weight)
+		}
 		if b.Weight < 0 {
 			return fmt.Errorf("%s bucket %d: negative weight %g", where, i, b.Weight)
 		}
@@ -205,6 +209,9 @@ func (d SizeDist) validate(where string, mtu int) error {
 func (d IATDist) validate(where string) error {
 	prev := 0.0
 	for i, q := range d.QuantilesMs {
+		if math.IsNaN(q) || math.IsInf(q, 0) {
+			return fmt.Errorf("%s quantile %d: must be finite, got %g", where, i, q)
+		}
 		if q < 0 {
 			return fmt.Errorf("%s quantile %d: negative value %g", where, i, q)
 		}
