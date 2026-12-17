@@ -11,15 +11,3 @@ require (
 )
 
 require golang.org/x/text v0.23.0 // indirect
-
-replace golang.org/x/crypto => /tmp/xcrypto
-
-replace golang.org/x/sys => /tmp/xsys
-
-replace golang.org/x/net => /tmp/xnet
-
-replace golang.org/x/term => /tmp/xterm
-
-replace golang.org/x/text => /tmp/xtext
-
-replace github.com/BurntSushi/toml => /tmp/btoml
