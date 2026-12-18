@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -183,6 +184,12 @@ func (r Rekey) Resolve() (after, jitter, linger, backoff time.Duration) {
 // Enabled reports whether any trigger is configured.
 func (r Rekey) Enabled() bool { after, _, _, _ := r.Resolve(); return after > 0 || r.AfterBytes > 0 }
 
+// Handshake tunes the node's UDP handshake admission limiter (УС-04).
+type Handshake struct {
+	Rate  float64 `toml:"rate"`  // max handshakes/sec before the DH; 0 = default (100)
+	Burst int     `toml:"burst"` // bucket depth; 0 = 2×rate
+}
+
 // Node is the configuration of marevo-node.
 type Node struct {
 	Listen         string        `toml:"listen"`
@@ -193,6 +200,7 @@ type Node struct {
 	Observability  Observability `toml:"observability"`
 	H2             NodeH2        `toml:"h2"`
 	Stream         NodeStream    `toml:"stream"`
+	Handshake      Handshake     `toml:"handshake"`
 	// PeersFile is an optional file in the old "<key> <ip> [name]" format;
 	// its entries are added to Peers.
 	PeersFile string `toml:"peers_file"`
@@ -379,6 +387,12 @@ func (c Node) Validate() (netip.Prefix, []PeerEntry, error) {
 	c.UDP.validate(&e)
 	c.Observability.validate(&e)
 	c.Obfs.validate(&e)
+	if c.Handshake.Rate < 0 || math.IsNaN(c.Handshake.Rate) || math.IsInf(c.Handshake.Rate, 0) {
+		e.add("handshake.rate must be a non-negative finite number, got %g", c.Handshake.Rate)
+	}
+	if c.Handshake.Burst < 0 {
+		e.add("handshake.burst must be >= 0, got %d", c.Handshake.Burst)
+	}
 	for _, p := range c.Egress.BlockTCP {
 		if p < 1 || p > 65535 {
 			e.add("egress.block_tcp: port %d out of range", p)

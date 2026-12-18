@@ -16,6 +16,10 @@ batch = 32                 # datagrams per system call; 1 = no batching
 gso = true
 gro = true
 
+[handshake]                # UDP handshake flood protection (УС-04)
+rate = 100                 # max handshakes/sec before the DH; 0 = default (100)
+burst = 0                  # bucket depth; 0 = 2×rate
+
 [egress]
 enabled = true             # NAT clients out to the internet
 wan = ""                   # empty: the interface of the default route

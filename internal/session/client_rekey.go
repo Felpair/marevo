@@ -2,9 +2,9 @@ package session
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/binary"
 	"io"
-	"math/rand"
 	"sync"
 	"time"
 
@@ -73,8 +73,23 @@ func (s *Session) attachClientRekey(cfg ClientConfig) {
 func (cr *clientRekey) pickTrigger() {
 	cr.triggerAt = cr.after
 	if cr.jitter > 0 {
-		cr.triggerAt += time.Duration(rand.Int63n(int64(cr.jitter)))
+		cr.triggerAt += time.Duration(cr.randUint64() % uint64(cr.jitter))
 	}
+}
+
+// randUint64 draws from the injected randomness source (cr.rand), so jitter is
+// deterministic in tests that inject a fixed reader, consistent with how the
+// handshake draws its ephemeral. Falls back to crypto/rand when unset.
+func (cr *clientRekey) randUint64() uint64 {
+	r := cr.rand
+	if r == nil {
+		r = cryptorand.Reader
+	}
+	var b [8]byte
+	if _, err := io.ReadFull(r, b[:]); err != nil {
+		return 0
+	}
+	return binary.BigEndian.Uint64(b[:])
 }
 
 // clientRekeyTick is called each keepalive tick: it times out a stuck
@@ -87,7 +102,7 @@ func (s *Session) clientRekeyTick(now time.Time) {
 	if cr.hs != nil { // a handshake is in flight
 		if now.After(cr.deadline) {
 			cr.hs = nil // give up; the response (if any) will be ignored
-			cr.fail(now)
+			cr.fail(s, now)
 		}
 		return
 	}
@@ -116,7 +131,7 @@ func (cr *clientRekey) triggered(keyAge time.Duration, txBytes uint64) bool {
 func (cr *clientRekey) startLocked(s *Session, now time.Time) {
 	local, err := randomIndex(cr.rand)
 	if err != nil {
-		cr.fail(now)
+		cr.fail(s, now)
 		return
 	}
 	hs, err := crypto.NewHandshake(crypto.Config{
@@ -124,7 +139,7 @@ func (cr *clientRekey) startLocked(s *Session, now time.Time) {
 		Static: cr.static, RemoteStatic: cr.serverStatic, Rand: cr.rand,
 	})
 	if err != nil {
-		cr.fail(now)
+		cr.fail(s, now)
 		return
 	}
 	var pl [initPayloadSize]byte
@@ -133,14 +148,14 @@ func (cr *clientRekey) startLocked(s *Session, now time.Time) {
 	pl[12] = initFlagRekey
 	msg, _, _, err := hs.WriteMessage([]byte{typeInit, 0, 0, 0}, pl[:])
 	if err != nil {
-		cr.fail(now)
+		cr.fail(s, now)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), clientRekeyWriteTimeout)
 	err = s.link.WritePacket(ctx, msg)
 	cancel()
 	if err != nil {
-		cr.fail(now)
+		cr.fail(s, now)
 		return
 	}
 	cr.hs = hs
@@ -148,8 +163,11 @@ func (cr *clientRekey) startLocked(s *Session, now time.Time) {
 	cr.deadline = now.Add(clientRekeyHandshakeTTL)
 }
 
-// fail records a failed attempt and sets the backoff gate. mu held.
-func (cr *clientRekey) fail(now time.Time) {
+// fail records a failed attempt — a handshake that could not be built, sent,
+// or answered in time — bumps the session's failure metric, and sets the
+// backoff gate. mu held. Disjoint from abortRekey, which counts cancelling an
+// already-installed next, so the two never double-count.
+func (cr *clientRekey) fail(s *Session, now time.Time) {
 	cr.hs = nil
 	shift := cr.attempt
 	if shift > maxRekeyBackoffShift {
@@ -157,6 +175,7 @@ func (cr *clientRekey) fail(now time.Time) {
 	}
 	cr.nextEligible = now.Add(cr.backoff << shift)
 	cr.attempt++
+	s.rekeyFailures.Add(1)
 }
 
 // onRekeyResp handles a typeResp for an in-flight rekey handshake. Called from
@@ -173,12 +192,12 @@ func (s *Session) onRekeyResp(pkt []byte) {
 	}
 	payload, send, recv, err := cr.hs.ReadMessage(nil, pkt[respHeaderSize:])
 	if err != nil || len(payload) != respPayloadSize {
-		cr.fail(s.now())
+		cr.fail(s, s.now())
 		return
 	}
 	remote := binary.BigEndian.Uint32(payload)
 	if remote == 0 {
-		cr.fail(s.now())
+		cr.fail(s, s.now())
 		return
 	}
 	kp := newKeypair(cr.local, remote, send, recv)
@@ -186,7 +205,7 @@ func (s *Session) onRekeyResp(pkt []byte) {
 	if !s.beginNextInitiator(kp) {
 		// An overlap is somehow already running; drop this pair. It was never
 		// installed, so letting the reference go is enough (GC reclaims it).
-		cr.fail(s.now())
+		cr.fail(s, s.now())
 		return
 	}
 	cr.attempt = 0

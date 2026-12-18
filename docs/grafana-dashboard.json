@@ -275,7 +275,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(marevo_rekeys_total{instance=~\"$instance\"}[1h]))",
+          "expr": "sum(increase(marevo_rekey_handshakes_total{instance=~\"$instance\"}[1h]))",
           "range": false,
           "instant": true
         }

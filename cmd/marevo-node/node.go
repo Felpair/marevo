@@ -185,7 +185,10 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 		if n.conn, err = transport.ListenUDPWith(cfg.Listen, udp); err != nil {
 			return err
 		}
-		n.srv, err = session.NewServer(n.conn, session.ServerConfig{Static: key, Authorize: n.authorize, Pad: n.pad, WrapLink: n.wrap})
+		n.srv, err = session.NewServer(n.conn, session.ServerConfig{
+			Static: key, Authorize: n.authorize, Pad: n.pad, WrapLink: n.wrap,
+			HandshakeRate: cfg.Handshake.Rate, HandshakeBurst: cfg.Handshake.Burst,
+		})
 		if err != nil {
 			return err
 		}
@@ -672,6 +675,7 @@ func (n *node) registry(udp transport.UDPOptions, nodeID string) *metrics.Regist
 		e(float64(st.HandshakesUnknownKey), "result", "unknown_key")
 		e(float64(st.HandshakesClockSkew), "result", "clock_skew")
 		e(float64(st.HandshakesReplay), "result", "replay")
+		e(float64(st.HandshakesThrottled), "result", "throttled")
 	})
 	r.CounterVec("marevo_handshake_rejected_total", "Rejected handshakes by transport and reason, across udp, h2 and stream.", func(e metrics.Emit) {
 		var st session.ServerStats
@@ -685,7 +689,7 @@ func (n *node) registry(udp transport.UDPOptions, nodeID string) *metrics.Regist
 		n.h2Rej.emit(e, "h2")
 		n.streamRej.emit(e, "stream")
 	})
-	r.Counter("marevo_rekeys_total", "UDP handshakes that rekeyed a live session instead of opening a new one.", func() float64 {
+	r.Counter("marevo_rekey_handshakes_total", "UDP rekey handshakes answered (a new key pair attached to a live session); counted when the response is sent, not when the rotation completes — see marevo_peer_rekeys_total for completed rotations.", func() float64 {
 		if n.srv == nil {
 			return 0
 		}

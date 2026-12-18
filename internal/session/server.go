@@ -40,6 +40,12 @@ type ServerConfig struct {
 	// session uses it — the obfs module chain (shaper, cover) hooks in
 	// here. nil = identity (default path, no wrapping).
 	WrapLink func(transport.Link) transport.Link
+
+	// HandshakeRate caps handshake processing to this many per second before
+	// the expensive DH (УС-04). 0 uses a default; a very large value
+	// effectively disables it. HandshakeBurst is the bucket depth (0 = 2×rate).
+	HandshakeRate  float64
+	HandshakeBurst int
 }
 
 // AllowList returns an Authorize func accepting exactly these keys.
@@ -74,8 +80,10 @@ type Server struct {
 	// Handshake outcomes and stray packets, read by metrics. The server
 	// never answers failures, so these counters are the only trace of them.
 	hsOK, hsBad, hsUnknownKey, hsClockSkew, hsReplay atomic.Uint64
-	hsRekey                                          atomic.Uint64
+	hsRekey, hsThrottled                             atomic.Uint64
 	unknownSession                                   atomic.Uint64
+
+	hs *hsLimiter // handshake admission rate limiter (УС-04)
 }
 
 // ServerStats is a snapshot of the server's counters.
@@ -87,6 +95,8 @@ type ServerStats struct {
 	// Rekeys are handshakes that added a key pair to a live session instead
 	// of opening a new one.
 	Rekeys uint64
+	// HandshakesThrottled are inits dropped by the rate limiter before the DH.
+	HandshakesThrottled uint64
 	// UnknownSessionPackets are data packets for an index the server does
 	// not have, e.g. from a client of a session closed or replaced.
 	UnknownSessionPackets uint64
@@ -98,6 +108,7 @@ func (s *Server) Stats() ServerStats {
 		HandshakesOK: s.hsOK.Load(), HandshakesBad: s.hsBad.Load(),
 		HandshakesUnknownKey: s.hsUnknownKey.Load(), HandshakesClockSkew: s.hsClockSkew.Load(),
 		HandshakesReplay: s.hsReplay.Load(), Rekeys: s.hsRekey.Load(),
+		HandshakesThrottled:   s.hsThrottled.Load(),
 		UnknownSessionPackets: s.unknownSession.Load(),
 	}
 }
@@ -126,6 +137,12 @@ func NewServer(conn transport.PacketConn, cfg ServerConfig) (*Server, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.HandshakeRate == 0 {
+		cfg.HandshakeRate = defaultHandshakeRate
+	}
+	if cfg.HandshakeBurst <= 0 {
+		cfg.HandshakeBurst = int(2 * cfg.HandshakeRate)
+	}
 	return &Server{
 		conn:    conn,
 		cfg:     cfg,
@@ -134,6 +151,7 @@ func NewServer(conn transport.PacketConn, cfg ServerConfig) (*Server, error) {
 		lastTS:  map[PeerKey]int64{},
 		accept:  make(chan *Session, cfg.AcceptQueue),
 		done:    make(chan struct{}),
+		hs:      newHSLimiter(cfg.HandshakeRate, cfg.HandshakeBurst, cfg.Now),
 	}, nil
 }
 
@@ -190,6 +208,12 @@ func (s *Server) Serve(ctx context.Context) error {
 func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort) {
 	if len(pkt) != initSize {
 		s.hsBad.Add(1)
+		return
+	}
+	// Admission control before any DH: a flood of well-formed inits must not
+	// starve the single reader's data path (УС-04). Dropped cheaply here.
+	if !s.hs.allow() {
+		s.hsThrottled.Add(1)
 		return
 	}
 	hs, err := crypto.NewHandshake(crypto.Config{Prologue: prologue, Static: s.cfg.Static, Rand: s.cfg.Rand})

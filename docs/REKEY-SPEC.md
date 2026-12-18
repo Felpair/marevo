@@ -49,7 +49,7 @@ WireGuard's rekey:
 3. Once the new keys are confirmed (first authenticated data packet seen on
    them), the sender switches sending to the new keys.
 4. The old keys linger briefly to drain in-flight packets, then are dropped
-   and zeroized.
+   (the only reference released; GC reclaims — see §5.2).
 
 No data gap: the new session is live **before** the old one is retired.
 
@@ -127,21 +127,25 @@ misconfiguration, documented in §8.
 
 - The old keys stay able to **receive** (not send) for `rekey_linger`
   (default 5 s) to drain reordered/in-flight packets.
-- After linger: drop the old `CipherState` pair, zeroize its keys, and free
-  the old receiver index. **Both sides** allocate a receive index (the
-  client for traffic from the node, the node for traffic from the client),
-  so **both** free their old index after linger — not only the node.
-- **Zeroize — the practical Go boundary.** `CipherState` is `{aead
+- After linger: drop the old key pair by **releasing the only pointer to it**
+  (`current`/`next`/`linger` are `atomic.Pointer[keypair]`), and free the old
+  receiver index. **Both sides** allocate a receive index (the client for
+  traffic from the node, the node for traffic from the client), so **both**
+  free their old index after linger — not only the node.
+- **Why reference-drop, not an explicit wipe.** `CipherState` is `{aead
   cipher.AEAD; n uint64}`: there is **no** exported key field to overwrite —
   the key lives inside the `chacha20poly1305` AEAD, and `cipher.AEAD` exposes
   no way to clear it (a known crypto/cipher limitation, same as crypto/tls
-  and crypto/ssh). So `CipherState.Zero()` drops the reference (`c.aead =
-  nil; c.n = 0`); the key bytes become unreachable and are overwritten
-  whenever the GC next reuses that memory, not synchronously. Reaching past
-  `cipher.AEAD` would need `unsafe` + chacha20poly1305 internals (fragile,
-  breaks on library bumps) — out of scope. After `Zero`, `HasKey()` is false
-  and Encrypt/Decrypt return `ErrNoKey`; the state is unrecoverable except via
-  a fresh `initializeKey`. Unit-tested (incl. double-Zero and nil receiver).
+  and crypto/ssh). An explicit `Zero()` could only null the `aead` pointer,
+  which is exactly what dropping the `*keypair` does for the GC — but calling
+  it from the retiring goroutine would **race** the receive path, which may
+  still hold the pair for a packet already in a decrypt batch. So retirement
+  only releases the reference: once no goroutine holds the pair, the GC
+  reclaims it, and the key bytes are overwritten whenever that memory is next
+  reused. **There is no guaranteed synchronous erasure of key material** — Go
+  does not provide one for `cipher.AEAD`, and reaching past it with `unsafe` +
+  chacha20poly1305 internals (fragile, breaks on library bumps) is out of
+  scope. The retire/decrypt race is covered by `TestRekeyRetireNoRaceWithDecrypt`.
 - Replay window is **per key pair**; the new pair starts with a fresh
   window. Counters do **not** carry across a rekey.
 - During overlap the receive path tries `current` then `next` — two AEAD
@@ -255,7 +259,11 @@ rekey is off, so `testbed/netns-e2e.sh` passes unchanged.
 
 ## 9. Metrics
 
-- `marevo_rekeys_total{result="ok"|"failed"}` — completed vs aborted rekeys.
+- `marevo_rekeys_total` (client) / `marevo_peer_rekeys_total` (node, per peer)
+  — completed rotations (promotions). `marevo_rekey_failures_total` — failed
+  attempts (handshake build/send/timeout and aborted handovers). Node-side
+  `marevo_rekey_handshakes_total` counts rekey handshakes answered (response
+  sent), which is not the same as a completed rotation.
 - `marevo_session_key_age_seconds` (gauge, **per peer**) — age of current
   keys. Cardinality note: one series per connected peer (≈N series at N
   peers); fine at this project's scale (≤~tens), keep in mind if it ever
@@ -266,8 +274,7 @@ rekey is off, so `testbed/netns-e2e.sh` passes unchanged.
 
 ## 10. Tests
 
-- **crypto**: `CipherState` swap/zeroize; a fresh `Split` differs from the
-  old (new keys).
+- **crypto**: a fresh `Split` differs from the old (new keys).
 - **session (unit, fake clock/link)**:
   - seamless handover: force a rekey mid-stream, assert **zero** dropped or
     mis-decrypted packets across the switch;
@@ -282,7 +289,8 @@ rekey is off, so `testbed/netns-e2e.sh` passes unchanged.
     does not start a second init;
   - linger: old key still opens an in-flight packet during linger, fails
     after;
-  - zeroize: `CipherState.Zero()` actually clears the key bytes;
+  - retire/decrypt race: retiring a linger pair never races a concurrent
+    decrypt under it (`TestRekeyRetireNoRaceWithDecrypt`, run with `-race`);
   - failed rekey: `current` survives, session keeps working, retry backs off.
 - **e2e (`netns-e2e.sh`)**: a long transfer (e.g. 50 MB) with
   `after` small (e.g. 2 s) must complete with correct checksum and show ≥N
@@ -292,7 +300,7 @@ rekey is off, so `testbed/netns-e2e.sh` passes unchanged.
 ## 11. Acceptance criteria
 
 1. With `[rekey] after="2s"`, a 50 MB transfer completes, checksum matches,
-   and `marevo_rekeys_total{result="ok"} >= 1` with zero `peer timed out` /
+   and `marevo_rekey_handshakes_total >= 1` with zero `peer timed out` /
    reconnect events in the client log.
 2. With rekey disabled, `netns-e2e.sh` (default) is unchanged and all
    existing tests pass.
@@ -320,9 +328,12 @@ future readers know the "why".
 - **Failed rekey — exponential backoff** 1/2/4/… capped at `after` (§6);
   the `after` timer restarts on promotion, not on init.
 - **One concurrent rekey** enforced by a `rekeying` flag (§6).
-- **Zeroize = drop the AEAD reference** via `CipherState.Zero()` (§5.2): the
-  key lives inside the `chacha20poly1305` AEAD and is not directly clearable
-  through `cipher.AEAD` — the practical boundary in Go, same as crypto/tls.
+- **Retirement = release the key pair's pointer** (§5.2), never a concurrent
+  wipe: the key lives inside the `chacha20poly1305` AEAD and is not directly
+  clearable through `cipher.AEAD` (the practical boundary in Go, same as
+  crypto/tls), and wiping from the retiring goroutine would race the receive
+  path. No guaranteed synchronous key erasure; GC reclaims after the last
+  reference drops.
 - **Both sides free their receive index** after linger (§5.2).
 
 Still genuinely open (revisit if observed, not blocking):
