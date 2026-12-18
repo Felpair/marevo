@@ -72,6 +72,13 @@ type Server struct {
 	byIndex map[uint32]*Session
 	byPeer  map[PeerKey]*Session
 	lastTS  map[PeerKey]int64
+	// Retransmitted message 1: the client resends the identical init until
+	// it gets an answer, so a response that was lost or slow is answered
+	// again from here, without a DH and without replacing the session that
+	// the first copy created. Keyed by the raw init bytes; one entry per
+	// peer (initByPeer holds its key for eviction).
+	initCache  map[string]*initReply
+	initByPeer map[PeerKey]string
 
 	accept    chan *Session
 	done      chan struct{}
@@ -80,7 +87,7 @@ type Server struct {
 	// Handshake outcomes and stray packets, read by metrics. The server
 	// never answers failures, so these counters are the only trace of them.
 	hsOK, hsBad, hsUnknownKey, hsClockSkew, hsReplay atomic.Uint64
-	hsRekey, hsThrottled                             atomic.Uint64
+	hsRekey, hsThrottled, hsRetransmit               atomic.Uint64
 	unknownSession                                   atomic.Uint64
 
 	hs *hsLimiter // handshake admission rate limiter (УС-04)
@@ -97,6 +104,9 @@ type ServerStats struct {
 	Rekeys uint64
 	// HandshakesThrottled are inits dropped by the rate limiter before the DH.
 	HandshakesThrottled uint64
+	// HandshakesRetransmitted are repeated copies of an already answered
+	// init that got the cached response again (lost or slow response).
+	HandshakesRetransmitted uint64
 	// UnknownSessionPackets are data packets for an index the server does
 	// not have, e.g. from a client of a session closed or replaced.
 	UnknownSessionPackets uint64
@@ -108,8 +118,9 @@ func (s *Server) Stats() ServerStats {
 		HandshakesOK: s.hsOK.Load(), HandshakesBad: s.hsBad.Load(),
 		HandshakesUnknownKey: s.hsUnknownKey.Load(), HandshakesClockSkew: s.hsClockSkew.Load(),
 		HandshakesReplay: s.hsReplay.Load(), Rekeys: s.hsRekey.Load(),
-		HandshakesThrottled:   s.hsThrottled.Load(),
-		UnknownSessionPackets: s.unknownSession.Load(),
+		HandshakesThrottled:     s.hsThrottled.Load(),
+		HandshakesRetransmitted: s.hsRetransmit.Load(),
+		UnknownSessionPackets:   s.unknownSession.Load(),
 	}
 }
 
@@ -144,14 +155,16 @@ func NewServer(conn transport.PacketConn, cfg ServerConfig) (*Server, error) {
 		cfg.HandshakeBurst = int(2 * cfg.HandshakeRate)
 	}
 	return &Server{
-		conn:    conn,
-		cfg:     cfg,
-		byIndex: map[uint32]*Session{},
-		byPeer:  map[PeerKey]*Session{},
-		lastTS:  map[PeerKey]int64{},
-		accept:  make(chan *Session, cfg.AcceptQueue),
-		done:    make(chan struct{}),
-		hs:      newHSLimiter(cfg.HandshakeRate, cfg.HandshakeBurst, cfg.Now),
+		conn:       conn,
+		cfg:        cfg,
+		byIndex:    map[uint32]*Session{},
+		byPeer:     map[PeerKey]*Session{},
+		lastTS:     map[PeerKey]int64{},
+		initCache:  map[string]*initReply{},
+		initByPeer: map[PeerKey]string{},
+		accept:     make(chan *Session, cfg.AcceptQueue),
+		done:       make(chan struct{}),
+		hs:         newHSLimiter(cfg.HandshakeRate, cfg.HandshakeBurst, cfg.Now),
 	}, nil
 }
 
@@ -208,6 +221,13 @@ func (s *Server) Serve(ctx context.Context) error {
 func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort) {
 	if len(pkt) != initSize {
 		s.hsBad.Add(1)
+		return
+	}
+	// A retransmission of an init we already answered: resend the cached
+	// response. Checked before the limiter — it costs a map lookup, no DH.
+	if r := s.cachedReply(pkt, from); r != nil {
+		s.hsRetransmit.Add(1)
+		_ = r.link.WritePacket(ctx, r.resp)
 		return
 	}
 	// Admission control before any DH: a flood of well-formed inits must not
@@ -300,6 +320,14 @@ func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort
 	old := s.byPeer[peer]
 	s.byIndex[local] = sess
 	s.byPeer[peer] = sess
+	if prev, ok := s.initByPeer[peer]; ok {
+		delete(s.initCache, prev)
+	}
+	key := string(pkt) // copies: pkt is the reader's buffer
+	s.initCache[key] = &initReply{
+		from: from, resp: append([]byte(nil), msg...), sess: sess, link: link, at: s.cfg.Now(),
+	}
+	s.initByPeer[peer] = key
 	s.mu.Unlock()
 	if old != nil {
 		old.closeLocal(ErrReplaced)
@@ -386,7 +414,42 @@ func (s *Server) forget(sess *Session) {
 	if s.byPeer[sess.peer] == sess {
 		delete(s.byPeer, sess.peer)
 	}
+	if key, ok := s.initByPeer[sess.peer]; ok && s.initCache[key].sess == sess {
+		delete(s.initCache, key)
+		delete(s.initByPeer, sess.peer)
+	}
 	s.mu.Unlock()
+}
+
+// initReplyTTL bounds how long a cached init response is resent. It covers
+// a client's whole handshake (default timeout 10s) with margin; after that
+// a copy of the init is treated as the replay it is.
+const initReplyTTL = 15 * time.Second
+
+// initReply is the response sent for one init, kept for retransmissions.
+type initReply struct {
+	from netip.AddrPort
+	resp []byte
+	sess *Session
+	link transport.Link
+	at   time.Time
+}
+
+// cachedReply returns the cached response for a byte-identical copy of an
+// init that was already answered, or nil. It is only resent to the address
+// the original came from, while the session it created is still active and
+// within initReplyTTL: a copy from anywhere else, or later, falls through
+// to the normal path, where the timestamp check rejects it as a replay. The
+// response is no larger than the init, so resending it amplifies nothing.
+func (s *Server) cachedReply(pkt []byte, from netip.AddrPort) *initReply {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.initCache[string(pkt)] // no allocation for a map lookup
+	if r == nil || r.from != from || r.sess.State() != StateActive ||
+		s.cfg.Now().Sub(r.at) > initReplyTTL {
+		return nil
+	}
+	return r
 }
 
 // forgetIndex frees one of a session's receive indexes (a retired key pair),

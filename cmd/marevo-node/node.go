@@ -676,6 +676,7 @@ func (n *node) registry(udp transport.UDPOptions, nodeID string) *metrics.Regist
 		e(float64(st.HandshakesClockSkew), "result", "clock_skew")
 		e(float64(st.HandshakesReplay), "result", "replay")
 		e(float64(st.HandshakesThrottled), "result", "throttled")
+		e(float64(st.HandshakesRetransmitted), "result", "retransmit")
 	})
 	r.CounterVec("marevo_handshake_rejected_total", "Rejected handshakes by transport and reason, across udp, h2 and stream.", func(e metrics.Emit) {
 		var st session.ServerStats

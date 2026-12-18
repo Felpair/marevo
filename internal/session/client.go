@@ -18,8 +18,14 @@ type ClientConfig struct {
 
 	// HandshakeTimeout bounds the whole handshake. Default 10s.
 	HandshakeTimeout time.Duration
-	// RetryInterval: on unreliable links a fresh message 1 is sent this
-	// often until a response arrives. Default 1s.
+	// RetryInterval: on unreliable links, if no response arrives within
+	// this time, the same message 1 is sent again. The copy is
+	// byte-identical, so a response to any copy completes the handshake
+	// (the server answers repeats from a cache, without a DH and without
+	// opening a new session); a response slower than the interval is no
+	// longer lost. The interval stays fixed rather than backing off: repeats
+	// are cheap for the server, and on a lossy link every attempt within
+	// HandshakeTimeout counts. Default 1s.
 	RetryInterval time.Duration
 
 	Timers    Timers
@@ -89,28 +95,36 @@ func Dial(ctx context.Context, link transport.Link, cfg ClientConfig) (*Session,
 		return nil, err
 	}
 
+	var (
+		local uint32
+		hs    *crypto.HandshakeState
+		msg   []byte
+	)
 	for hctx.Err() == nil {
-		local, err := randomIndex(cfg.Rand)
-		if err != nil {
-			return fail(err)
-		}
-		hs, err := crypto.NewHandshake(crypto.Config{
-			Initiator:    true,
-			Prologue:     prologue,
-			Static:       cfg.Static,
-			RemoteStatic: cfg.ServerStatic,
-			Rand:         cfg.Rand,
-		})
-		if err != nil {
-			return fail(err)
-		}
-		var payload [initPayloadSize]byte
-		binary.BigEndian.PutUint64(payload[:8], uint64(cfg.Now().UnixNano()))
-		binary.BigEndian.PutUint32(payload[8:], local)
-
-		msg, _, _, err := hs.WriteMessage([]byte{typeInit, 0, 0, 0}, payload[:])
-		if err != nil {
-			return fail(err)
+		if hs == nil {
+			// A new attempt: fresh index, ephemeral and timestamp. Repeats
+			// below resend this exact message rather than starting over, so
+			// a slow response to an earlier copy is still the right one.
+			var err error
+			if local, err = randomIndex(cfg.Rand); err != nil {
+				return fail(err)
+			}
+			hs, err = crypto.NewHandshake(crypto.Config{
+				Initiator:    true,
+				Prologue:     prologue,
+				Static:       cfg.Static,
+				RemoteStatic: cfg.ServerStatic,
+				Rand:         cfg.Rand,
+			})
+			if err != nil {
+				return fail(err)
+			}
+			var payload [initPayloadSize]byte
+			binary.BigEndian.PutUint64(payload[:8], uint64(cfg.Now().UnixNano()))
+			binary.BigEndian.PutUint32(payload[8:], local)
+			if msg, _, _, err = hs.WriteMessage([]byte{typeInit, 0, 0, 0}, payload[:]); err != nil {
+				return fail(err)
+			}
 		}
 		if err := link.WritePacket(hctx, msg); err != nil {
 			if hctx.Err() != nil {
@@ -123,7 +137,12 @@ func Dial(ctx context.Context, link transport.Link, cfg ClientConfig) (*Session,
 		remote, send, recv, err := awaitResponse(actx, link, hs, local)
 		acancel()
 		if err != nil {
-			continue // timeout or bad response: try again with a fresh handshake
+			if errors.Is(err, errBadResponse) {
+				// The handshake state has absorbed a bad message; it cannot
+				// read the real one any more. Start a fresh attempt.
+				hs = nil
+			}
+			continue
 		}
 		if !stop() {
 			break // the timeout fired and closed the link meanwhile
