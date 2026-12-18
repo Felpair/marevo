@@ -24,8 +24,9 @@ sealed packets, so it reshapes timing/cover without touching plaintext.
 
 | File | What |
 |------|------|
-| `obfs.go` | `StreamObfuscator`, `ObfsModule` interfaces; `PassStream`/`PassModule` no-ops; `Chain`; the name registry (`Register*`, `Module`/`Modules`/`Stream`, `Options`). |
+| `obfs.go` | `StreamObfuscator`, `ObfsModule` interfaces; `PassStream`/`PassModule` no-ops; `Chain`; `ClientHandshake`/`ServerHandshake` (deadline-bounded obfuscator handshake); the name registry (`Register*`, `Module`/`Modules`/`Stream`, `Options`). |
 | `obfs_test.go` | passthrough identity, empty `Chain`, registry resolve/unknown/reserved. |
+| `stream_seam_test.go` | the stream seam with a toy non-passthrough obfuscator; handshake deadline and cancel. |
 | `profile/` | the traffic-shape profile loader + distiller (its own README). |
 
 ## Padding (wired end to end)
@@ -142,10 +143,54 @@ per client link on the node, so no two connections share a timing sequence.
 A fixed `seed` is deterministic (node links get `seed+1, seed+2, …`) and is
 for tests and ablations only — a repeated sequence is itself a fingerprint.
 
+## obfs4 adapter: what is ready and what the adapter must do
+
+The seam is done and tested with a non-passthrough obfuscator
+(`stream_seam_test.go`: a toy XOR obfuscator with its own handshake carries
+the full path TCP → obfuscator → framing → Noise → data, both ways; a
+silent server and a cancelled ctx cannot hang the handshake). Use that test
+as the template for the real one.
+
+**Already in place (do not redo):**
+- `transport = "stream"` on the client and `[stream] listen` on the node:
+  plain TCP, `obfs.StreamObfuscator` on the raw conn, then marevo framing.
+- Both binaries call the obfuscator through `obfs.ClientHandshake` /
+  `obfs.ServerHandshake`, which put a deadline on the raw conn for the
+  obfuscator's handshake (10 s or ctx, whichever is earlier), clear it
+  after, and close the conn on failure. The adapter's `Client`/`Server`
+  just do the handshake on `conn`.
+- Selection by name: `[obfs] stream = "obfs4"`, parameters in
+  `[obfs.stream_params]` (free-form strings), passed as `Options.Params`.
+  `Options.Dir` is `C2S` on the client, `S2C` on the node.
+- Failures count as reason `obfs` in `marevo_handshake_rejected_total`.
+
+**The adapter has to:**
+1. Live in its own package (e.g. `internal/obfs/obfs4`) and register itself:
+   `func init() { obfs.RegisterStream("obfs4", newObfs4) }`. Add a blank
+   import of that package next to `internal/obfs/builtin` in both
+   `cmd/marevo-client` and `cmd/marevo-node`.
+2. Node side: obfs4 needs a persistent identity (node ID, private key, DRBG
+   seed). Generate it on first start into a state file named by a param
+   (e.g. `state_dir`) and reuse it after; the client needs the matching
+   `cert` (and `iat_mode`) — print it once in the log or via `marevo-ctl`.
+3. Client side: build the client factory from `cert` and `iat_mode` params;
+   validate them in the factory (`newObfs4` returns an error), so a bad
+   config fails at start, not on the first dial.
+4. Check deadlines: if lyrebird's `WrapConn` sets or clears the conn
+   deadline itself, it overrides ours — make sure the handshake is still
+   bounded on both sides (the silent-server test above, with obfs4).
+5. Add `lyrebird` to `go.mod` with `go get` + `go mod tidy` locally and
+   commit `go.mod`/`go.sum` with the adapter; keep `go 1.24` building.
+
+**Overlaps to decide, not to stack blindly:** obfs4 pads and (with
+`iat_mode` 1/2) shapes timing on its own. marevo's `pad` and `shaper`
+work on the stream path too. Running both pads twice and fights over
+timing; start with `iat_mode = 0` and marevo's shaping off on the stream
+transport, then measure combinations with `research/analyze.py`.
+
 ## Not yet written
 
-- **obfs4 adapter** (`RegisterStream("obfs4", …)` wrapping lyrebird): the
-  stream transport and the `StreamObfuscator` seam are in place.
+- **obfs4 adapter**: see the section above.
 - **Joint size×timing and burst structure**: sizes and gaps are shaped
   independently, from marginal distributions; a classifier on their joint
   distribution or on burst lengths can still tell them apart (plan C:

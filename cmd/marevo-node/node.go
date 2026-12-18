@@ -441,19 +441,16 @@ func (n *node) streamLoop(ctx context.Context) {
 			return
 		}
 		go func() {
-			// Bound the obfuscator handshake with a deadline on the raw conn
-			// (a blocked Read does not observe ctx). Passthrough returns at
-			// once, so the deadline is harmless there.
-			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-			wc, werr := n.sobf.Server(ctx, conn)
+			// The obfuscator handshake runs under a deadline on the raw conn
+			// (a blocked Read does not observe ctx); the Noise handshake
+			// below has its own.
+			wc, werr := obfs.ServerHandshake(ctx, n.sobf, conn)
 			if werr != nil {
 				n.streamFailed.Add(1)
 				n.streamRej.obfs.Add(1)
-				conn.Close()
 				n.log.Debug("stream obfs handshake failed", "from", addr, "err", werr)
 				return
 			}
-			_ = conn.SetDeadline(time.Time{}) // cleared; the Noise handshake has its own deadline
 			var link transport.Link = transport.NewStreamLink(wc)
 			if n.wrap != nil {
 				link = n.wrap(link)

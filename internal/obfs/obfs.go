@@ -21,8 +21,10 @@ package obfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/Felpair/marevo/internal/obfs/profile"
 	"github.com/Felpair/marevo/internal/transport"
@@ -203,4 +205,56 @@ func Stream(name string, opts Options) (StreamObfuscator, error) {
 		return nil, fmt.Errorf("obfs: unknown stream obfuscator %q (adapter not registered?)", name)
 	}
 	return f(opts)
+}
+
+// HandshakeTimeout bounds a StreamObfuscator's own handshake (before the
+// Noise handshake, which has its own deadline).
+const HandshakeTimeout = 10 * time.Second
+
+// ClientHandshake runs so.Client on a freshly dialed conn with a deadline:
+// a blocked Read does not observe ctx, so without one a peer (or a
+// middlebox) that accepts and then stays silent would hang the client's
+// dial for ever. The deadline is the earlier of ctx's and HandshakeTimeout,
+// and it is cleared before returning. On error conn is closed.
+func ClientHandshake(ctx context.Context, so StreamObfuscator, conn net.Conn, addr string) (net.Conn, error) {
+	return handshake(ctx, conn, func() (net.Conn, error) { return so.Client(ctx, conn, addr) })
+}
+
+// ServerHandshake is ClientHandshake for a just-accepted conn.
+func ServerHandshake(ctx context.Context, so StreamObfuscator, conn net.Conn) (net.Conn, error) {
+	return handshake(ctx, conn, func() (net.Conn, error) { return so.Server(ctx, conn) })
+}
+
+// ErrHandshakeTimeout is returned when a StreamObfuscator handshake runs
+// past HandshakeTimeout.
+var ErrHandshakeTimeout = errors.New("obfs: stream obfuscator handshake timed out")
+
+func handshake(ctx context.Context, conn net.Conn, run func() (net.Conn, error)) (net.Conn, error) {
+	dl := time.Now().Add(HandshakeTimeout)
+	ctxBound := false
+	if d, ok := ctx.Deadline(); ok && d.Before(dl) {
+		dl, ctxBound = d, true
+	}
+	_ = conn.SetDeadline(dl)
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	wc, err := run()
+	stop()
+	if err != nil {
+		conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// The conn deadline can fire a hair before ctx reports expiry:
+		// name the bound that actually ended the handshake.
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			if ctxBound {
+				return nil, context.DeadlineExceeded
+			}
+			return nil, fmt.Errorf("%w: %v", ErrHandshakeTimeout, err)
+		}
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return wc, nil
 }

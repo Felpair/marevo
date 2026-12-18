@@ -185,10 +185,9 @@ func run(log *slog.Logger, cfg config.Client) error {
 			if err != nil {
 				return nil, err
 			}
-			wc, err := streamObf.Client(ctx, conn, nodeAddr.String())
+			wc, err := obfs.ClientHandshake(ctx, streamObf, conn, nodeAddr.String())
 			if err != nil {
-				conn.Close()
-				return nil, err
+				return nil, err // conn already closed
 			}
 			return obfs.Chain(transport.NewStreamLink(wc), mods...), nil
 		}
