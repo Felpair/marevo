@@ -242,3 +242,64 @@ func TestStreamSeamCancelUnblocks(t *testing.T) {
 		t.Fatalf("cancel took %v", el)
 	}
 }
+
+// greedyObfs behaves like lyrebird: it sets its own, much longer deadline
+// on the raw conn before reading, then blocks reading a peer that never
+// answers. Its declared bounds differ per side.
+type greedyObfs struct{ client, server time.Duration }
+
+func (greedyObfs) Name() string { return "greedy-test" }
+
+func (g greedyObfs) HandshakeTimeout(server bool) time.Duration {
+	if server {
+		return g.server
+	}
+	return g.client
+}
+
+func (greedyObfs) block(conn net.Conn) (net.Conn, error) {
+	_ = conn.SetDeadline(time.Now().Add(time.Hour)) // overrides ours
+	var b [1]byte
+	_, err := conn.Read(b[:])
+	return nil, err
+}
+
+func (g greedyObfs) Client(_ context.Context, conn net.Conn, _ string) (net.Conn, error) {
+	return g.block(conn)
+}
+
+func (g greedyObfs) Server(_ context.Context, conn net.Conn) (net.Conn, error) {
+	return g.block(conn)
+}
+
+func TestHandshakeBoundSurvivesDeadlineOverride(t *testing.T) {
+	so := greedyObfs{client: 150 * time.Millisecond, server: 400 * time.Millisecond}
+	for _, side := range []struct {
+		name string
+		run  func(net.Conn) error
+		want time.Duration
+	}{
+		{"client", func(c net.Conn) error {
+			_, err := obfs.ClientHandshake(context.Background(), so, c, "pipe")
+			return err
+		}, so.client},
+		{"server", func(c net.Conn) error {
+			_, err := obfs.ServerHandshake(context.Background(), so, c)
+			return err
+		}, so.server},
+	} {
+		a, b := net.Pipe()
+		start := time.Now()
+		err := side.run(a)
+		el := time.Since(start)
+		b.Close()
+		if !errors.Is(err, obfs.ErrHandshakeTimeout) {
+			t.Errorf("%s: err = %v, want ErrHandshakeTimeout", side.name, err)
+		}
+		// The obfuscator's own 1h deadline must not extend the bound, and
+		// each side uses its declared bound, not the 10s default.
+		if el < side.want || el > side.want+500*time.Millisecond {
+			t.Errorf("%s: took %v, want about %v", side.name, el, side.want)
+		}
+	}
+}

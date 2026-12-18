@@ -155,9 +155,10 @@ as the template for the real one.
 - `transport = "stream"` on the client and `[stream] listen` on the node:
   plain TCP, `obfs.StreamObfuscator` on the raw conn, then marevo framing.
 - Both binaries call the obfuscator through `obfs.ClientHandshake` /
-  `obfs.ServerHandshake`, which put a deadline on the raw conn for the
-  obfuscator's handshake (10 s or ctx, whichever is earlier), clear it
-  after, and close the conn on failure. The adapter's `Client`/`Server`
+  `obfs.ServerHandshake`, which bound the obfuscator's handshake (10 s, or
+  what the obfuscator declares via `HandshakeTimeouter`, or ctx, whichever
+  is earliest) with a timer on the raw conn, clear the deadline after, and
+  close the conn on failure. The adapter's `Client`/`Server`
   just do the handshake on `conn`.
 - Selection by name: `[obfs] stream = "obfs4"`, parameters in
   `[obfs.stream_params]` (free-form strings), passed as `Options.Params`.
@@ -176,9 +177,18 @@ as the template for the real one.
 3. Client side: build the client factory from `cert` and `iat_mode` params;
    validate them in the factory (`newObfs4` returns an error), so a bad
    config fails at start, not on the first dial.
-4. Check deadlines: if lyrebird's `WrapConn` sets or clears the conn
-   deadline itself, it overrides ours — make sure the handshake is still
-   bounded on both sides (the silent-server test above, with obfs4).
+4. Deadlines: lyrebird sets its own conn deadlines (60 s client, 30 s
+   server) — that is fine, `ClientHandshake`/`ServerHandshake` enforce
+   their bound with a timer, so a deadline set by the obfuscator cannot
+   extend it; do not hide `SetDeadline` from lyrebird. On the server,
+   implement `obfs.HandshakeTimeouter` and return at least 90 s (lyrebird's
+   30 s handshake timeout + up to 60 s random close delay): a failed
+   handshake must keep obfs4's randomised close, or every probe sees the
+   node close at the same fixed time. The client may keep the 10 s default.
+   After the handshake, `obfs4Conn.SetDeadline`/`SetWriteDeadline` return
+   `ENOTSUP`, and marevo's stream link uses `SetWriteDeadline` to unblock a
+   write on cancel: return a wrapper whose deadline methods go to the raw
+   conn.
 5. Add `lyrebird` to `go.mod` with `go get` + `go mod tidy` locally and
    commit `go.mod`/`go.sum` with the adapter; keep `go 1.24` building.
 
