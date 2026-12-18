@@ -60,7 +60,7 @@ type node struct {
 	h2     *transport.H2Server        // nil when HTTP/2 is off
 	stream *transport.TCPStreamServer // nil when the stream transport is off
 	dev    tun.Device
-	pad    func(ptLen int) int                 // obfs size padding for node->client; nil = off
+	pad    session.PadFunc                     // obfs size padding for node->client; nil = off
 	wrap   func(transport.Link) transport.Link // obfs module chain for node->client links; nil = off
 	sobf   obfs.StreamObfuscator               // stream-transport obfuscator; set when stream is on
 
@@ -170,7 +170,7 @@ func run(log *slog.Logger, load func() (config.Node, error)) error {
 		prof = p
 	}
 	if cfg.Obfs.Pad {
-		n.pad = prof.SizeFor(profile.S2C).PadTarget
+		n.pad = prof.PadFunc(profile.S2C)
 		log.Info("obfs padding on", "profile", prof.Name, "dir", "s2c")
 	}
 	if mods, merr := obfs.Modules(cfg.Obfs.Modules, obfs.Options{Profile: prof, Dir: profile.S2C, Params: cfg.Obfs.Params}); merr != nil {

@@ -88,7 +88,7 @@ func newShaperWithClock(t *testing.T, q []float64, cfg Config, clock *fakeClock)
 func TestSampleIATConstant(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	for i := 0; i < 100; i++ {
-		if got := SampleIAT([]float64{5, 5, 5}, rng); got != 5*time.Millisecond {
+		if got := SampleIAT([]float64{5, 5, 5}, nil, rng); got != 5*time.Millisecond {
 			t.Fatalf("got %v, want 5ms", got)
 		}
 	}
@@ -98,7 +98,7 @@ func TestSampleIATBounds(t *testing.T) {
 	rng := rand.New(rand.NewSource(2))
 	q := []float64{0.2, 1.0, 4.0, 12.0, 40.0}
 	for i := 0; i < 10_000; i++ {
-		d := SampleIAT(q, rng)
+		d := SampleIAT(q, nil, rng)
 		if d < 200*time.Microsecond || d > 40*time.Millisecond {
 			t.Fatalf("sample %v out of [0.2ms, 40ms]", d)
 		}
@@ -236,7 +236,7 @@ func TestWrapWithSeedDeterministic(t *testing.T) {
 		s := tmpl.WrapWithSeed(&stubLink{}, seed).(*shaper)
 		q := make([]time.Duration, 64)
 		for i := range q {
-			q[i] = SampleIAT(tmpl.quantiles, s.rng)
+			q[i] = SampleIAT(tmpl.quantiles, tmpl.levels, s.rng)
 		}
 		return q
 	}
@@ -257,7 +257,7 @@ func TestWrapWithSeedDifferentSeeds(t *testing.T) {
 		s := tmpl.WrapWithSeed(&stubLink{}, seed).(*shaper)
 		q := make([]time.Duration, 64)
 		for i := range q {
-			q[i] = SampleIAT(tmpl.quantiles, s.rng)
+			q[i] = SampleIAT(tmpl.quantiles, tmpl.levels, s.rng)
 		}
 		return q
 	}
@@ -284,10 +284,99 @@ func TestWrapWithSeedZeroUsesTemplateSeed(t *testing.T) {
 	wrap := tmpl.Wrap(&stubLink{}).(*shaper)
 	withZero := tmpl.WrapWithSeed(&stubLink{}, 0).(*shaper)
 	for i := 0; i < 32; i++ {
-		a := SampleIAT(tmpl.quantiles, wrap.rng)
-		b := SampleIAT(tmpl.quantiles, withZero.rng)
+		a := SampleIAT(tmpl.quantiles, tmpl.levels, wrap.rng)
+		b := SampleIAT(tmpl.quantiles, tmpl.levels, withZero.rng)
 		if a != b {
 			t.Fatalf("i=%d: Wrap=%v, WrapWithSeed(0)=%v; want same", i, a, b)
+		}
+	}
+}
+
+func TestSampleIATLevels(t *testing.T) {
+	// Quantiles at non-uniform levels, as research/profile.py emits them.
+	q := []float64{1, 10, 100}
+	levels := []float64{0.1, 0.5, 0.9}
+	rng := rand.New(rand.NewSource(7))
+	const n = 50000
+	var below10, atMin, atMax int
+	for i := 0; i < n; i++ {
+		d := SampleIAT(q, levels, rng)
+		if d < time.Millisecond || d > 100*time.Millisecond {
+			t.Fatalf("sample %v outside [1ms,100ms]", d)
+		}
+		if d < 10*time.Millisecond {
+			below10++
+		}
+		if d == time.Millisecond {
+			atMin++
+		}
+		if d == 100*time.Millisecond {
+			atMax++
+		}
+	}
+	// Median is 10ms: about half below it. The old uniform-grid sampler would
+	// have treated 10ms as the 0.5 level too, but would put no mass at the
+	// clamps; with levels 0.1/0.9 roughly 10% sits on each end.
+	if f := float64(below10) / n; f < 0.48 || f > 0.52 {
+		t.Errorf("P(<10ms) = %.3f, want ~0.5", f)
+	}
+	if f := float64(atMin) / n; f < 0.08 || f > 0.12 {
+		t.Errorf("P(=1ms) = %.3f, want ~0.1 (mass below level[0])", f)
+	}
+	if f := float64(atMax) / n; f < 0.08 || f > 0.12 {
+		t.Errorf("P(=100ms) = %.3f, want ~0.1 (mass above level[n-1])", f)
+	}
+
+	// Skewed levels move the median: with levels 0.1/0.2/0.9, 10ms is the
+	// 0.2 quantile, so most samples land above it.
+	skew := []float64{0.1, 0.2, 0.9}
+	below10 = 0
+	for i := 0; i < n; i++ {
+		if SampleIAT(q, skew, rng) < 10*time.Millisecond {
+			below10++
+		}
+	}
+	if f := float64(below10) / n; f < 0.18 || f > 0.22 {
+		t.Errorf("skewed P(<10ms) = %.3f, want ~0.2", f)
+	}
+}
+
+func TestLevelsValidated(t *testing.T) {
+	q := []float64{1, 2, 3}
+	for _, l := range [][]float64{{0.1, 0.5}, {0.5, 0.4, 0.9}, {0.1, 0.5, 1.1}} {
+		if _, err := NewTemplate(q, Config{Levels: l}); err == nil {
+			t.Errorf("levels %v accepted", l)
+		}
+	}
+	if _, err := NewTemplate(q, Config{Levels: []float64{0.1, 0.5, 0.9}}); err != nil {
+		t.Errorf("valid levels rejected: %v", err)
+	}
+}
+
+func TestDefaultSeedRandomPerLink(t *testing.T) {
+	q := []float64{0.2, 1, 4, 12, 40}
+	tmpl, err := NewTemplate(q, Config{}) // Seed unset
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq := func() [16]time.Duration {
+		s := tmpl.WrapWithSeed(&stubLink{}, 0).(*shaper)
+		var out [16]time.Duration
+		for i := range out {
+			out[i] = SampleIAT(s.quantiles, s.levels, s.rng)
+		}
+		return out
+	}
+	if a, b := seq(), seq(); a == b {
+		t.Error("two links with unset seed produced the same IAT sequence")
+	}
+	// An explicit seed stays deterministic.
+	fixed, _ := NewTemplate(q, Config{Seed: 42})
+	x := fixed.WrapWithSeed(&stubLink{}, 0).(*shaper)
+	y := fixed.WrapWithSeed(&stubLink{}, 0).(*shaper)
+	for i := 0; i < 16; i++ {
+		if SampleIAT(q, nil, x.rng) != SampleIAT(q, nil, y.rng) {
+			t.Fatal("explicit seed is not deterministic")
 		}
 	}
 }

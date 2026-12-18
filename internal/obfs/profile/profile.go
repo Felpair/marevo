@@ -17,13 +17,19 @@ package profile
 import (
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"sort"
 
 	"github.com/BurntSushi/toml"
 )
 
-// DefaultMTU matches the tunnel default elsewhere in marevo.
+// DefaultMTU is the default largest bucket bound for UnitPlaintext; it
+// matches the tunnel default elsewhere in marevo.
 const DefaultMTU = 1360
+
+// DefaultIPMTU is the default largest bucket bound for UnitIP: an Ethernet
+// path MTU, i.e. the largest IP packet a capture usually shows.
+const DefaultIPMTU = 1500
 
 // Mode selects how a size target is chosen for a packet.
 const (
@@ -32,11 +38,24 @@ const (
 	// input always yields the same target, which keeps the ablation
 	// (Г6) and netns-e2e reproducible. This is the v1 default.
 	ModeNearest = "nearest"
-	// ModeSample draws a target from the bucket weights (>= current
-	// size). Stochastic; reserved for later experiments. It is a valid
-	// value but Load/Decode reject it until it is implemented, so an
-	// ablation never silently runs as nearest while labelled "sample".
+	// ModeSample draws a target from the bucket weights, restricted to
+	// buckets >= the packet's current size (the cover's size distribution
+	// conditioned on "at least this big"). Stochastic, so the weights
+	// actually shape the output; not reproducible run to run.
 	ModeSample = "sample"
+)
+
+// Size units: what a bucket bound measures.
+const (
+	// UnitPlaintext: bounds are plaintext frame bytes inside a marevo
+	// packet. The legacy meaning, kept as the default so hand-written
+	// profiles behave exactly as before.
+	UnitPlaintext = "plaintext"
+	// UnitIP: bounds are IP total length (header + payload), the
+	// encapsulation-independent size a network observer sees and the one
+	// research/profile.py emits (ip_len). Converted to plaintext per link
+	// using the link's real header overhead.
+	UnitIP = "ip"
 )
 
 // Bucket is one entry of a size histogram: a weight placed at an upper
@@ -54,8 +73,14 @@ type SizeDist struct {
 // IATDist is the inter-arrival distribution for one direction, given as
 // empirical quantiles in milliseconds (ascending). Consumed by a timing
 // shaper; ignored by the padding path.
+//
+// Levels are the probability levels (0..1, strictly ascending) the
+// quantiles were taken at, e.g. [0.1, 0.25, 0.5, 0.75, 0.9, 0.99]. When
+// omitted the quantiles are taken to be equidistant over 0..1 — only right
+// for a hand-written uniform grid. research/profile.py always writes them.
 type IATDist struct {
 	QuantilesMs []float64 `toml:"quantiles_ms"`
+	Levels      []float64 `toml:"levels"`
 }
 
 // Directions groups the two per-direction distributions.
@@ -74,8 +99,9 @@ type iatDirs struct {
 // Profile is a whole traffic-shape profile.
 type Profile struct {
 	Name string   `toml:"name"`
-	MTU  int      `toml:"mtu"`
+	MTU  int      `toml:"mtu"` // largest bucket bound, in Unit
 	Mode string   `toml:"mode"`
+	Unit string   `toml:"unit"` // "plaintext" (default) or "ip"
 	Size sizeDirs `toml:"size"`
 	IAT  iatDirs  `toml:"iat"`
 }
@@ -93,9 +119,6 @@ func Load(path string) (*Profile, error) {
 	}
 	p.applyDefaults()
 	if err := p.Validate(); err != nil {
-		return nil, fmt.Errorf("profile %s: %w", path, err)
-	}
-	if err := p.checkSupported(); err != nil {
 		return nil, fmt.Errorf("profile %s: %w", path, err)
 	}
 	return &p, nil
@@ -116,32 +139,24 @@ func Decode(data []byte) (*Profile, error) {
 	if err := p.Validate(); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
-	if err := p.checkSupported(); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
-	}
 	return &p, nil
 }
 
-// checkSupported rejects a profile whose mode is valid but not yet
-// implemented, so a mislabelled ablation fails loudly instead of running
-// as nearest. Removed for a mode once its logic lands.
-func (p *Profile) checkSupported() error {
-	if p.Mode == ModeSample {
-		return fmt.Errorf("mode %q is not implemented yet (use %q)", ModeSample, ModeNearest)
-	}
-	return nil
-}
-
 func (p *Profile) applyDefaults() {
+	if p.Unit == "" {
+		p.Unit = UnitPlaintext
+	}
 	if p.MTU == 0 {
 		p.MTU = DefaultMTU
+		if p.Unit == UnitIP {
+			p.MTU = DefaultIPMTU
+		}
 	}
 	if p.Mode == "" {
 		p.Mode = ModeNearest
 	}
-	// Canonicalize bucket order (ascending by UpTo). PadTarget does not
-	// depend on order, but a sorted list reads better and is what a future
-	// ModeSample will want. Done explicitly, not silently relied upon.
+	// Canonicalize bucket order (ascending by UpTo). Neither PadTarget nor
+	// PadTargetSample depends on order, but a sorted list reads better.
 	sortBuckets(p.Size.C2S.Bucket)
 	sortBuckets(p.Size.S2C.Bucket)
 }
@@ -151,14 +166,20 @@ func sortBuckets(bs []Bucket) {
 }
 
 // Validate checks that the profile is internally consistent and safe to
-// hand to a module: a known mode, a positive MTU, bucket bounds within
-// 1..MTU, non-negative weights with a positive sum, and ascending
-// non-negative IAT quantiles.
+// hand to a module: a known mode and unit, a positive MTU, bucket bounds
+// within 1..MTU, non-negative finite weights with a positive sum, ascending
+// non-negative IAT quantiles and, if given, strictly ascending levels in
+// [0,1] matching them one to one.
 func (p *Profile) Validate() error {
 	switch p.Mode {
 	case ModeNearest, ModeSample:
 	default:
 		return fmt.Errorf("unknown mode %q (want %q or %q)", p.Mode, ModeNearest, ModeSample)
+	}
+	switch p.Unit {
+	case UnitPlaintext, UnitIP:
+	default:
+		return fmt.Errorf("unknown unit %q (want %q or %q)", p.Unit, UnitPlaintext, UnitIP)
 	}
 	if p.MTU <= 0 {
 		return fmt.Errorf("mtu must be positive, got %d", p.MTU)
@@ -199,10 +220,8 @@ func (d SizeDist) validate(where string, mtu int) error {
 	if sum <= 0 {
 		return fmt.Errorf("%s: bucket weights sum to %g, must be > 0", where, sum)
 	}
-	// ModeNearest ignores weights, so sum > 0 is enough here. When
-	// ModeSample lands it must additionally require the weights to be
-	// normalized (|sum-1| <= 1e-6) or normalize them, else the drawn
-	// distribution is skewed; that check belongs with the sample logic.
+	// ModeSample normalizes by the weight of the eligible buckets at draw
+	// time, so weights need not sum to 1; sum > 0 is enough.
 	return nil
 }
 
@@ -220,12 +239,25 @@ func (d IATDist) validate(where string) error {
 		}
 		prev = q
 	}
+	if len(d.Levels) > 0 {
+		if len(d.Levels) != len(d.QuantilesMs) {
+			return fmt.Errorf("%s: %d levels for %d quantiles", where, len(d.Levels), len(d.QuantilesMs))
+		}
+		for i, l := range d.Levels {
+			if math.IsNaN(l) || l < 0 || l > 1 {
+				return fmt.Errorf("%s level %d: %g not in [0,1]", where, i, l)
+			}
+			if i > 0 && l <= d.Levels[i-1] {
+				return fmt.Errorf("%s level %d: %g not above previous %g (must strictly ascend)", where, i, l, d.Levels[i-1])
+			}
+		}
+	}
 	return nil
 }
 
-// PadTarget returns the plaintext/wire size a packet of current size n
-// should be padded up to, under ModeNearest: the smallest bucket upper
-// bound >= n. Padding never shrinks a packet, so if n already exceeds
+// PadTarget returns the size (in the profile's unit) a packet of current
+// size n should be padded up to, under ModeNearest: the smallest bucket
+// upper bound >= n. Padding never shrinks a packet, so if n already exceeds
 // every bucket (or the distribution is empty), n is returned unchanged.
 func (d SizeDist) PadTarget(n int) int {
 	best := -1
@@ -238,6 +270,59 @@ func (d SizeDist) PadTarget(n int) int {
 		return n
 	}
 	return best
+}
+
+// PadTargetSample is the ModeSample counterpart of PadTarget: among buckets
+// with an upper bound >= n it picks one with probability proportional to
+// its weight. With no eligible bucket, or zero eligible weight, it falls
+// back to PadTarget. Safe for concurrent use (math/rand/v2's global source).
+func (d SizeDist) PadTargetSample(n int) int {
+	var total float64
+	for _, b := range d.Bucket {
+		if b.UpTo >= n {
+			total += b.Weight
+		}
+	}
+	if total <= 0 {
+		return d.PadTarget(n)
+	}
+	r := rand.Float64() * total
+	for _, b := range d.Bucket {
+		if b.UpTo < n {
+			continue
+		}
+		if r < b.Weight {
+			return b.UpTo
+		}
+		r -= b.Weight
+	}
+	return d.PadTarget(n) // float rounding at the top end
+}
+
+// PadFunc returns the per-packet padding function for direction d, in the
+// shape session.PadFunc expects: plaintext length and the link's
+// plaintext-to-IP overhead in, target plaintext length out. For UnitIP
+// profiles it converts plaintext to IP length, picks a target with the
+// profile's mode, and converts back; for UnitPlaintext the overhead is
+// ignored.
+func (p *Profile) PadFunc(d Dir) func(ptLen, overhead int) int {
+	dist := p.SizeFor(d)
+	ip := p.Unit == UnitIP
+	sample := p.Mode == ModeSample
+	return func(ptLen, overhead int) int {
+		off := 0
+		if ip {
+			off = overhead
+		}
+		n := ptLen + off
+		var t int
+		if sample {
+			t = dist.PadTargetSample(n)
+		} else {
+			t = dist.PadTarget(n)
+		}
+		return t - off
+	}
 }
 
 // Dir names a traffic direction for lookups.
@@ -266,8 +351,8 @@ func (p *Profile) IATFor(d Dir) IATDist {
 
 // String renders a one-line summary for logs.
 func (p *Profile) String() string {
-	return fmt.Sprintf("profile %q mode=%s mtu=%d size[c2s=%d s2c=%d] iat[c2s=%d s2c=%d]",
-		p.Name, p.Mode, p.MTU,
+	return fmt.Sprintf("profile %q mode=%s unit=%s mtu=%d size[c2s=%d s2c=%d] iat[c2s=%d s2c=%d]",
+		p.Name, p.Mode, p.Unit, p.MTU,
 		len(p.Size.C2S.Bucket), len(p.Size.S2C.Bucket),
 		len(p.IAT.C2S.QuantilesMs), len(p.IAT.S2C.QuantilesMs))
 }

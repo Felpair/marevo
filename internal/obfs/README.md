@@ -13,8 +13,8 @@ is an exact no-op, so the wire is byte-identical to a build without obfs and
 | Point | Where | What plugs in | Status |
 |-------|-------|---------------|--------|
 | **Per-datagram size padding** | `session.SendBatch` / `sendFrames`, before sealing | a `profile`-driven pad target | **wired** (see below) |
-| **`ObfsModule`** | wraps a `transport.Link` | timing shaper, cover packets (sealed stream) | interface + registry; chain-wiring is the user's next step |
-| **`StreamObfuscator`** | wraps the `net.Conn` under `NewStreamLink` | lyrebird obfs4 | interface + registry; needs the obfs4 adapter + a TCP stream transport |
+| **`ObfsModule`** | wraps a `transport.Link` | timing shaper (`builtin`), later cover packets | **wired**: `obfs.Chain` over every link (UDP, h2, stream), fresh per dial |
+| **`StreamObfuscator`** | wraps the `net.Conn` under `NewStreamLink` | lyrebird obfs4 | **wired** for `transport = "stream"`; the obfs4 adapter itself is not written yet |
 
 Padding sits *inside* encryption (PADDING frames, pre-seal) so sizes are
 hidden from a passive observer; the shaper is a `Link` wrapper that only sees
@@ -43,16 +43,27 @@ stream       = "none"             # StreamObfuscator name; "none"/"" = passthrou
 ```
 
 When `pad = true`, the binaries load the profile and set a pad function on
-the session: the **client** pads its `c2s` direction, the **node** pads
-`s2c`. A packet's plaintext is extended with a PADDING frame up to the
-nearest profile bucket (`SizeDist.PadTarget`), and PADDING is skipped on
-receive, so only the wire size changes. Both send paths are covered
+the session (`Profile.PadFunc`): the **client** pads its `c2s` direction,
+the **node** pads `s2c`. A packet's plaintext is extended with a PADDING
+frame up to a profile bucket — the nearest one under `mode = "nearest"`, a
+weighted draw among the eligible ones under `mode = "sample"` — and PADDING
+is skipped on receive, so only the wire size changes.
+
+**Units.** The session calls the pad function with the plaintext length and
+the overhead between plaintext and the IP packet: `DataOverhead` (header +
+AEAD tag) plus the link's `LinkProps.HeaderOverhead` (UDP+IPv4 = 28,
+UDP+IPv6 = 48; 0 for stream/h2 links, where TCP segmentation decides the
+packet sizes anyway). A profile with `unit = "ip"` — what
+`research/profile.py` emits — is matched in IP bytes, so a bucket of 1500
+means a 1500-byte IP packet in a capture, which is what `analyze.py`
+compares. `unit = "plaintext"` (the default, for old hand-written profiles)
+ignores the overhead. Both send paths are covered
 (`SendBatch` and single `sendFrames`), so keepalives and control frames are
 shaped too. With `pad = false` the pad function is nil and the path is
 byte-identical.
 
-Two clamps apply, in order: `PadTarget` clamps the target to the **profile
-MTU**, then `padTo` clamps it again to the session's **`MaxFramesSize()`**,
+Two clamps apply, in order: bucket bounds never exceed the **profile
+MTU**, then `padTo` clamps the target to the session's **`MaxFramesSize()`**,
 so the wire packet always fits one datagram even if the profile was captured
 at a different MTU than the session runs at.
 
@@ -86,16 +97,28 @@ is what lets a ready-made obfuscator and a self-written one plug in the same
 way — the division of labour: these sockets are the framework's, the
 obfuscators are yours.
 
-## Not yet wired (next step, needs the obfuscators)
+## Timing shaper (`builtin`, module name `"shaper"`)
 
-- **`ObfsModule` chain** on the datagram `Link`: resolve `cfg.Obfs.Modules`
-  fresh per dial (so a reconnect gets clean per-link state) and
-  `obfs.Chain(link, mods...)`. Left out until there is a stateful module, to
-  avoid shipping a half-tested integration.
-- **`StreamObfuscator`** on the stream path: obfs4 wraps the raw TCP conn,
-  but the current h2 transport manages TLS internally with no clean `net.Conn`
-  seam, so obfs4 wants its own `dial TCP → StreamObfuscator.Client → NewStreamLink`
-  transport — that is part of the adapter.
+A delay-only `Link` wrapper: before each write it samples a target gap from
+the profile's IAT quantiles (inverse piecewise-linear CDF at the profile's
+`levels`) and waits until at least that long after the previous write,
+capped by `max_delay_ms` (≤ 500). A batch is delayed as a whole. Being
+delay-only, it can stretch gaps but never shorten them: the gaps it emits
+are `max(natural, sampled)`, so it imitates the cover exactly only when the
+tunnel is busier than the cover. Filling in the missing packets (cover
+traffic) is the next step.
+
+Seeding: with `seed` unset every link draws a random seed, on the client and
+per client link on the node, so no two connections share a timing sequence.
+A fixed `seed` is deterministic (node links get `seed+1, seed+2, …`) and is
+for tests and ablations only — a repeated sequence is itself a fingerprint.
+
+## Not yet written
+
+- **obfs4 adapter** (`RegisterStream("obfs4", …)` wrapping lyrebird): the
+  stream transport and the `StreamObfuscator` seam are in place.
+- **Cover packets**: a module that injects sealed PADDING-only packets to
+  fill gaps the delay-only shaper cannot create.
 
 ## Tests
 

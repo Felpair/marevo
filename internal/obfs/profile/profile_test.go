@@ -98,10 +98,117 @@ func TestPadTargetEmptyIsNoop(t *testing.T) {
 	}
 }
 
-func TestSampleRejected(t *testing.T) {
-	_, err := Decode([]byte(`name="x"` + "\n" + `mode="sample"`))
-	if err == nil {
-		t.Fatal("expected mode=sample to be rejected until implemented, got nil")
+func TestSampleMode(t *testing.T) {
+	src := `name="x"` + "\n" + `mode="sample"` + "\n" +
+		`[[size.c2s.bucket]]` + "\n" + `upto=100` + "\n" + `weight=1` + "\n" +
+		`[[size.c2s.bucket]]` + "\n" + `upto=200` + "\n" + `weight=3` + "\n" +
+		`[[size.c2s.bucket]]` + "\n" + `upto=300` + "\n" + `weight=0`
+	p, err := Decode([]byte(src))
+	if err != nil {
+		t.Fatalf("mode=sample must be accepted: %v", err)
+	}
+	d := p.SizeFor(C2S)
+	counts := map[int]int{}
+	const n = 20000
+	for i := 0; i < n; i++ {
+		counts[d.PadTargetSample(50)]++
+	}
+	if counts[300] != 0 {
+		t.Errorf("zero-weight bucket chosen %d times", counts[300])
+	}
+	if f := float64(counts[200]) / n; f < 0.72 || f > 0.78 {
+		t.Errorf("bucket 200 frequency %.3f, want ~0.75", f)
+	}
+	// Only buckets >= n are eligible: 150 can only go to 200 (300 has weight 0).
+	for i := 0; i < 1000; i++ {
+		if got := d.PadTargetSample(150); got != 200 {
+			t.Fatalf("PadTargetSample(150) = %d, want 200", got)
+		}
+	}
+	// No eligible weight at all -> falls back to nearest; above all -> unchanged.
+	if got := d.PadTargetSample(250); got != 300 {
+		t.Errorf("PadTargetSample(250) = %d, want 300 (nearest fallback)", got)
+	}
+	if got := d.PadTargetSample(400); got != 400 {
+		t.Errorf("PadTargetSample(400) = %d, want 400 (never shrink)", got)
+	}
+}
+
+func TestUnit(t *testing.T) {
+	p, err := Decode([]byte(`name="x"`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Unit != UnitPlaintext || p.MTU != DefaultMTU {
+		t.Errorf("defaults = unit %q mtu %d, want %q %d", p.Unit, p.MTU, UnitPlaintext, DefaultMTU)
+	}
+	ip, err := Decode([]byte(`name="x"` + "\n" + `unit="ip"`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ip.MTU != DefaultIPMTU {
+		t.Errorf("unit=ip default mtu = %d, want %d", ip.MTU, DefaultIPMTU)
+	}
+	if _, err := Decode([]byte(`name="x"` + "\n" + `unit="wire"`)); err == nil {
+		t.Error("unknown unit accepted")
+	}
+}
+
+func TestPadFuncUnits(t *testing.T) {
+	const buckets = "\n[[size.c2s.bucket]]\nupto=200\nweight=1\n[[size.c2s.bucket]]\nupto=1500\nweight=1"
+	// Any overhead works; the point is the plaintext<->IP conversion.
+	const off = 60
+
+	pt, err := Decode([]byte(`name="x"` + "\n" + `mtu=1500` + buckets))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pt.PadFunc(C2S)(100, off); got != 200 {
+		t.Errorf("plaintext unit: PadFunc(100) = %d, want 200 (overhead ignored)", got)
+	}
+
+	ip, err := Decode([]byte(`name="x"` + "\n" + `unit="ip"` + buckets))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := ip.PadFunc(C2S)
+	// 100 plaintext + 60 overhead = 160 on the wire -> bucket 200 -> 140 plaintext.
+	if got := f(100, off); got != 140 {
+		t.Errorf("ip unit: PadFunc(100) = %d, want 140", got)
+	}
+	// 150 + 60 = 210 -> bucket 1500 -> 1440.
+	if got := f(150, off); got != 1440 {
+		t.Errorf("ip unit: PadFunc(150) = %d, want 1440", got)
+	}
+	// Above every bucket: unchanged, never shrinks.
+	if got := f(1450, off); got != 1450 {
+		t.Errorf("ip unit: PadFunc(1450) = %d, want 1450", got)
+	}
+}
+
+func TestIATLevels(t *testing.T) {
+	base := `name="x"` + "\n[iat.c2s]\nquantiles_ms=[1,2,3]\n"
+	ok := []string{
+		"",
+		"levels=[0.1,0.5,0.9]",
+		"levels=[0,0.5,1]",
+	}
+	for _, l := range ok {
+		if _, err := Decode([]byte(base + l)); err != nil {
+			t.Errorf("%q rejected: %v", l, err)
+		}
+	}
+	bad := []string{
+		"levels=[0.1,0.5]",     // length mismatch
+		"levels=[0.1,0.5,1.5]", // out of range
+		"levels=[-0.1,0.5,0.9]",
+		"levels=[0.5,0.5,0.9]", // not strictly ascending
+		"levels=[0.9,0.5,0.1]",
+	}
+	for _, l := range bad {
+		if _, err := Decode([]byte(base + l)); err == nil {
+			t.Errorf("%q accepted", l)
+		}
 	}
 }
 

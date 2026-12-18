@@ -145,7 +145,7 @@ func run(log *slog.Logger, cfg config.Client) error {
 		prof = p
 	}
 	if cfg.Obfs.Pad {
-		scfg.Pad = prof.SizeFor(profile.C2S).PadTarget
+		scfg.Pad = prof.PadFunc(profile.C2S)
 		log.Info("obfs padding on", "profile", prof.Name, "dir", "c2s")
 	}
 	mods, merr := obfs.Modules(cfg.Obfs.Modules, obfs.Options{Profile: prof, Dir: profile.C2S, Params: cfg.Obfs.Params})

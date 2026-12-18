@@ -686,7 +686,7 @@ func TestObfsPaddingShapesAllDataPackets(t *testing.T) {
 	e := newEnv(t, nil)
 	ctx := ctxT(t)
 	cfg := e.clientCfg()
-	cfg.Pad = func(ptLen int) int { return target } // pad every packet up to target
+	cfg.Pad = func(ptLen, _ int) int { return target } // pad every packet up to target
 	cli, rl := e.dial(t, cfg, nil)
 	srv, err := e.srv.Accept(ctx)
 	if err != nil {
@@ -713,6 +713,43 @@ func TestObfsPaddingShapesAllDataPackets(t *testing.T) {
 	for i, p := range pkts {
 		if len(p) != want {
 			t.Fatalf("data packet %d = %d bytes, want %d (padding to target)", i, len(p), want)
+		}
+	}
+}
+
+func TestObfsPaddingIPUnit(t *testing.T) {
+	// A profile in IP units says "this packet should be N bytes in an IP
+	// capture". The session must hand PadFunc the full plaintext->IP
+	// overhead (session framing + AEAD tag + UDP + IPv4 headers here) so
+	// the IP-level size lands exactly on the bucket.
+	const ipTarget = 700
+	e := newEnv(t, nil)
+	ctx := ctxT(t)
+	cfg := e.clientCfg()
+	var sawOverhead atomic.Int64
+	cfg.Pad = func(ptLen, overhead int) int {
+		sawOverhead.Store(int64(overhead))
+		return ipTarget - overhead
+	}
+	cli, rl := e.dial(t, cfg, nil)
+	if _, err := e.srv.Accept(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Send(ctx, data(1, "hi")); err != nil {
+		t.Fatal(err)
+	}
+	wantOff := DataOverhead + transport.UDPHeader + transport.IPv4Header
+	if got := int(sawOverhead.Load()); got != wantOff {
+		t.Fatalf("PadFunc overhead = %d, want %d (DataOverhead+UDP+IPv4)", got, wantOff)
+	}
+	pkts := rl.packets(typeData)
+	if len(pkts) == 0 {
+		t.Fatal("no data packet recorded")
+	}
+	ipHdr := transport.UDPHeader + transport.IPv4Header
+	for i, p := range pkts {
+		if len(p)+ipHdr != ipTarget {
+			t.Fatalf("data packet %d: IP size %d, want %d", i, len(p)+ipHdr, ipTarget)
 		}
 	}
 }
@@ -744,7 +781,7 @@ func TestObfsPaddingSkippedWhenTargetBelowSize(t *testing.T) {
 	e := newEnv(t, nil)
 	ctx := ctxT(t)
 	cfg := e.clientCfg()
-	cfg.Pad = func(ptLen int) int { return 10 } // below any real frame
+	cfg.Pad = func(ptLen, _ int) int { return 10 } // below any real frame
 	cli, rl := e.dial(t, cfg, nil)
 	srv, err := e.srv.Accept(ctx)
 	if err != nil {

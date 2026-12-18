@@ -13,6 +13,8 @@ package shaper
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -43,11 +45,16 @@ type Config struct {
 	// MaxDelay caps the delay inserted before any single write. Zero
 	// means DefaultMaxDelay. Negative is rejected by NewTemplate.
 	MaxDelay time.Duration
-	// Seed initialises the PRNG. Zero is substituted with 1 so that
-	// "no seed set" still produces a reproducible sequence. Two shapers
-	// with the same seed and the same call sequence produce the same
-	// IAT samples.
+	// Seed initialises the PRNG. Zero (the default) draws a fresh random
+	// seed for every link, so a client's IAT sequence differs across
+	// connections and between clients. A non-zero seed is deterministic —
+	// two shapers with the same seed and call sequence produce the same
+	// samples — which is for tests and ablations, not for deployment: a
+	// fixed sequence is itself a fingerprint.
 	Seed uint64
+	// Levels are the probability levels of the quantiles (see
+	// profile.IATDist.Levels); nil means a uniform grid over 0..1.
+	Levels []float64
 }
 
 // Template is an immutable, per-session factory for a shaper. It is the
@@ -55,8 +62,9 @@ type Config struct {
 // once, and Wrap returns a fresh shaper for each link.
 type Template struct {
 	quantiles []float64
+	levels    []float64 // nil = uniform grid
 	maxDelay  time.Duration
-	seed      uint64
+	seed      uint64 // 0 = random per link
 }
 
 // NewTemplate validates quantilesMS and cfg. quantilesMS holds empirical
@@ -64,6 +72,9 @@ type Template struct {
 // 0, 1/(n-1), …, 1. It must be non-empty, non-negative, and non-decreasing.
 func NewTemplate(quantilesMS []float64, cfg Config) (*Template, error) {
 	if err := validateQuantiles(quantilesMS); err != nil {
+		return nil, fmt.Errorf("shaper: %w", err)
+	}
+	if err := validateLevels(cfg.Levels, len(quantilesMS)); err != nil {
 		return nil, fmt.Errorf("shaper: %w", err)
 	}
 	if cfg.MaxDelay < 0 {
@@ -75,24 +86,21 @@ func NewTemplate(quantilesMS []float64, cfg Config) (*Template, error) {
 	if cfg.MaxDelay > MaxDelayLimit {
 		return nil, fmt.Errorf("shaper: MaxDelay %v exceeds hard limit %v", cfg.MaxDelay, MaxDelayLimit)
 	}
-	seed := cfg.Seed
-	if seed == 0 {
-		seed = 1
-	}
 	return &Template{
 		quantiles: quantilesMS,
+		levels:    cfg.Levels,
 		maxDelay:  cfg.MaxDelay,
-		seed:      seed,
+		seed:      cfg.Seed,
 	}, nil
 }
 
 // Name implements obfs.ObfsModule.
 func (*Template) Name() string { return "shaper" }
 
-// Wrap implements obfs.ObfsModule. It uses the template seed, which is
-// right for the client (one link, one sequence) and for tests/ablation
-// where reproducibility is the point. The returned link must not fail: the
-// configuration was already validated by NewTemplate.
+// Wrap implements obfs.ObfsModule. It uses the template seed: random per
+// link by default, fixed if Config.Seed was set (tests/ablation). The
+// returned link must not fail: the configuration was already validated by
+// NewTemplate.
 func (t *Template) Wrap(next transport.Link) transport.Link {
 	return t.WrapWithSeed(next, 0)
 }
@@ -108,9 +116,13 @@ func (t *Template) WrapWithSeed(next transport.Link, seed uint64) transport.Link
 	if seed == 0 {
 		seed = t.seed
 	}
+	if seed == 0 {
+		seed = randomSeed()
+	}
 	return &shaper{
 		next:      next,
 		quantiles: t.quantiles,
+		levels:    t.levels,
 		maxDelay:  t.maxDelay,
 		rng:       rand.New(rand.NewSource(int64(seed))),
 		now:       time.Now,
@@ -121,6 +133,7 @@ func (t *Template) WrapWithSeed(next transport.Link, seed uint64) transport.Link
 type shaper struct {
 	next      transport.Link
 	quantiles []float64
+	levels    []float64
 	maxDelay  time.Duration
 
 	mu       sync.Mutex
@@ -171,7 +184,7 @@ func (s *shaper) wait(ctx context.Context) error {
 	now := s.now()
 	var d time.Duration
 	if !s.lastSend.IsZero() {
-		iat := SampleIAT(s.quantiles, s.rng)
+		iat := SampleIAT(s.quantiles, s.levels, s.rng)
 		if iat > s.maxDelay {
 			iat = s.maxDelay
 		}
@@ -197,6 +210,39 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// randomSeed draws a non-zero seed from crypto/rand. The PRNG it seeds is
+// not a secret-keeping generator; the point is only that sequences differ
+// across links and restarts.
+func randomSeed() uint64 {
+	var b [8]byte
+	for {
+		if _, err := cryptorand.Read(b[:]); err != nil {
+			return uint64(time.Now().UnixNano()) | 1
+		}
+		if v := binary.LittleEndian.Uint64(b[:]); v != 0 {
+			return v
+		}
+	}
+}
+
+func validateLevels(l []float64, n int) error {
+	if l == nil {
+		return nil
+	}
+	if len(l) != n {
+		return fmt.Errorf("%d levels for %d quantiles", len(l), n)
+	}
+	for i, v := range l {
+		switch {
+		case math.IsNaN(v) || v < 0 || v > 1:
+			return fmt.Errorf("level[%d]=%v not in [0,1]", i, v)
+		case i > 0 && v <= l[i-1]:
+			return fmt.Errorf("level[%d]=%v not above level[%d]=%v", i, v, i-1, l[i-1])
+		}
+	}
+	return nil
 }
 
 func validateQuantiles(q []float64) error {

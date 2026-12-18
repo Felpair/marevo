@@ -27,9 +27,9 @@ type ClientConfig struct {
 	Now       func() time.Time // default time.Now
 	Rand      io.Reader        // default crypto/rand
 
-	// Pad, if set, enables per-datagram size padding on the send path:
-	// it maps a packet's plaintext length to a target length. nil = off.
-	Pad func(ptLen int) int
+	// Pad, if set, enables per-datagram size padding on the send path
+	// (see PadFunc). nil = off.
+	Pad PadFunc
 
 	// Rekey triggers (client-driven, REKEY-SPEC.md §4). The client starts a
 	// rekey once the current key is RekeyAfter old (plus up to RekeyJitter of

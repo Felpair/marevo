@@ -57,7 +57,8 @@ modules = []           # datagram modules, in order, e.g. ["shaper"]
 stream = "none"        # stream-transport obfuscator; "none" = passthrough
 [obfs.params]          # params for the datagram modules
 # max_delay_ms = "50"  # shaper: cap per-write delay in ms (default 100)
-# seed = "1"           # shaper: PRNG seed (default 1; deterministic)
+# seed = "1"           # shaper: fixed PRNG seed, tests/ablation only
+                       # (unset = random per link; a fixed one is a fingerprint)
 
 [[peer]]
 name = "laptop"

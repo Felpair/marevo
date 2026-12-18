@@ -152,7 +152,7 @@ type Session struct {
 	// pad, if set, maps a packet's plaintext length to a target length to
 	// pad up to (via a PADDING frame, before sealing). nil means no
 	// padding: the send path is byte-identical to a build without obfs.
-	pad func(ptLen int) int
+	pad PadFunc
 
 	state    atomic.Int32
 	in       chan []frame.Frame
@@ -197,7 +197,7 @@ type sessionParams struct {
 	timers        Timers
 	queue         int
 	now           func() time.Time
-	pad           func(ptLen int) int
+	pad           PadFunc
 	rekeyLinger   time.Duration // how long a retired pair still receives; default 5s
 }
 
@@ -241,6 +241,13 @@ func newSession(p sessionParams) *Session {
 
 func (s *Session) start() { go s.keepaliveLoop() }
 
+// PadFunc maps a packet's plaintext length to the plaintext length it should
+// be padded to. overhead is the number of bytes between plaintext and the IP
+// packet on the wire (marevo header and tag plus the link's UDP/IP headers;
+// for stream links, just the marevo overhead), so a profile measured in IP
+// lengths can convert both ways. A result below ptLen means "no padding".
+type PadFunc func(ptLen, overhead int) int
+
 // padTo appends a PADDING frame to dst so that a packet whose current
 // plaintext length is curLen reaches the padder's target, clamped to
 // MaxFramesSize so the packet still fits one datagram. It returns dst
@@ -254,7 +261,9 @@ func (s *Session) padTo(dst []byte, curLen int) []byte {
 		return dst
 	}
 	maxPT := s.MaxFramesSize()
-	target := s.pad(curLen)
+	// overhead converts plaintext length to the IP-packet length the peer's
+	// network sees: our header+tag, plus the link's UDP/IP headers.
+	target := s.pad(curLen, DataOverhead+s.link.Props().HeaderOverhead)
 	if target > maxPT {
 		target = maxPT
 	}

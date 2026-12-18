@@ -33,8 +33,8 @@ type ServerConfig struct {
 	Rand        io.Reader        // default crypto/rand
 
 	// Pad, if set, enables per-datagram size padding on every per-client
-	// session's send path. nil = off.
-	Pad func(ptLen int) int
+	// session's send path (see PadFunc). nil = off.
+	Pad PadFunc
 
 	// WrapLink, if set, wraps each per-client datagram Link before the
 	// session uses it — the obfs module chain (shaper, cover) hooks in

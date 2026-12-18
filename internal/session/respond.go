@@ -26,8 +26,9 @@ type RespondConfig struct {
 	Now          func() time.Time // default time.Now
 	Rand         io.Reader        // default crypto/rand
 
-	// Pad, if set, enables per-datagram size padding on the send path. nil = off.
-	Pad func(ptLen int) int
+	// Pad, if set, enables per-datagram size padding on the send path
+	// (see PadFunc). nil = off.
+	Pad PadFunc
 }
 
 var (

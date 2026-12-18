@@ -38,7 +38,19 @@ type LinkProps struct {
 	Ordered  bool
 	// MTU is the largest packet WritePacket accepts.
 	MTU int
+	// HeaderOverhead is how many bytes of network headers below the marevo
+	// packet each packet carries on the wire (UDP+IPv4 = 28, UDP+IPv6 = 48),
+	// so size padding can aim at a target IP-packet length. 0 for stream
+	// links, where marevo packets are not 1:1 with IP packets.
+	HeaderOverhead int
 }
+
+// UDP/IP header sizes for HeaderOverhead.
+const (
+	UDPHeader  = 8
+	IPv4Header = 20
+	IPv6Header = 40
+)
 
 // Link carries whole packets in both directions. This is the FrameLink of
 // ТЗ §4.3; it carries encrypted packets (one or more frames each), hence

@@ -6,12 +6,16 @@
 # service. Generate one from a real capture with research/profile.py.
 
 name = "nextcloud-webdav"   # free-form label, shown in logs
-mtu  = 1360                 # must match the tunnel MTU; bucket bounds <= this
-mode = "nearest"            # "nearest" (deterministic, default). "sample" is
-                            # reserved and rejected on load until implemented.
+unit = "plaintext"          # what sizes measure: "plaintext" (default; the
+                            # session's frame bytes) or "ip" (IP packet length,
+                            # as in a capture; what research/profile.py emits)
+mtu  = 1360                 # largest bucket bound, in unit (default 1360 for
+                            # plaintext, 1500 for ip)
+mode = "nearest"            # "nearest" (deterministic, default) or "sample"
+                            # (weighted draw among buckets >= the packet)
 
 # --- packet-size distribution -------------------------------------------
-# Each bucket is an upper bound (bytes) with a weight. Under "nearest" a
+# Each bucket is an upper bound (in unit) with a weight. Under "nearest" a
 # packet is padded up to the smallest upto >= its current size. Weights are
 # used only under "sample". Padding never shrinks a packet.
 
@@ -38,12 +42,15 @@ upto = 1360
 weight = 0.8
 
 # --- inter-arrival distribution -----------------------------------------
-# Empirical quantiles in milliseconds, ascending. Consumed by a timing
-# shaper; the padding path ignores these. Omit a direction to leave its
+# Empirical quantiles in milliseconds, ascending. Consumed by the timing
+# shaper; the padding path ignores these. levels gives the probability of
+# each quantile (strictly ascending, in [0, 1]); without it the values are
+# read as a uniform grid 0, 1/(n-1), ..., 1. Omit a direction to leave its
 # timing untouched.
 
 [iat.c2s]
 quantiles_ms = [0.2, 1.0, 4.0, 12.0, 40.0]
+levels       = [0.05, 0.25, 0.5, 0.75, 0.99]
 
 [iat.s2c]
 quantiles_ms = [0.1, 0.5, 2.0, 8.0]

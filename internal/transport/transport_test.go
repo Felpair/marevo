@@ -280,3 +280,28 @@ func FuzzStreamLinkRead(f *testing.F) {
 		}
 	})
 }
+
+func TestDatagramLinkHeaderOverhead(t *testing.T) {
+	c, err := ListenUDP("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cases := []struct {
+		remote string
+		want   int
+	}{
+		{"192.0.2.1:443", UDPHeader + IPv4Header},
+		{"[::ffff:192.0.2.1]:443", UDPHeader + IPv4Header}, // v4-mapped is IPv4 on the wire
+		{"[2001:db8::1]:443", UDPHeader + IPv6Header},
+	}
+	for _, tc := range cases {
+		l, err := NewDatagramLink(c, netip.MustParseAddrPort(tc.remote), DatagramLinkConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := l.Props().HeaderOverhead; got != tc.want {
+			t.Errorf("%s: HeaderOverhead = %d, want %d", tc.remote, got, tc.want)
+		}
+	}
+}

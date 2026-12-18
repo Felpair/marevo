@@ -11,20 +11,32 @@ closeness back against the same cover with analyze.py.
 Usage:
     python3 profile.py cover.csv -o nextcloud.toml --name nextcloud-webdav
 
-Size buckets are the upper edges of a few quantile bins of wire_len per
+Units. Sizes are taken from ip_len (the IP packet length, no link-layer
+header) and the profile is emitted with unit = "ip", so the Go side pads
+the *IP* size of a Marevo packet onto the bucket — the same quantity
+analyze.py compares by default. wire_len (orig_len on the capture link)
+is not used: it includes the L2 header of whatever link the capture was
+taken on, which is not a property of the cover service.
+
+Size buckets are the upper edges of a few quantile bins of ip_len per
 direction, so a handful of buckets cover the bulk of the mass. Inter-arrival
 quantiles are taken from the gaps between consecutive packets in each
-direction. This is a starting point to hand-tune, not a final profile.
+direction, at the probability levels in IAT_Q; those levels are emitted
+next to the values (levels = [...]) so the shaper's sampler inverts the
+right CDF. This is a starting point to hand-tune, not a final profile.
 """
 import argparse
 import csv
 import sys
 
-# Fixed MTU target; bucket bounds are clamped to this.
-DEFAULT_MTU = 1360
-# Quantile positions for size buckets and for inter-arrival.
+# Largest IP packet; bucket bounds are clamped to this. Matches
+# profile.DefaultIPMTU on the Go side.
+DEFAULT_MTU = 1500
+# Quantile positions for size buckets and for inter-arrival. IAT_Q is
+# emitted as the profile's levels, so it may be any strictly ascending
+# grid in [0, 1]; denser in the tails than the old uniform assumption.
 SIZE_Q = [0.25, 0.5, 0.75, 0.95, 1.0]
-IAT_Q = [0.1, 0.25, 0.5, 0.75, 0.9, 0.99]
+IAT_Q = [0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]
 
 
 def quantile(sorted_vals, q):
@@ -49,12 +61,12 @@ def read_csv(path):
             if d not in sizes:
                 continue
             try:
-                wl = int(row["wire_len"])
+                n = int(row["ip_len"])
                 ts = float(row["ts"])
             except (KeyError, ValueError):
                 continue
-            if wl > 0:
-                sizes[d].append(wl)
+            if n > 0:
+                sizes[d].append(n)
             times[d].append(ts)
     return sizes, times
 
@@ -116,6 +128,7 @@ def emit(name, mtu, sizes, times, out):
     w(f'name = "{name}"\n')
     w(f"mtu  = {mtu}\n")
     w('mode = "nearest"\n')
+    w('unit = "ip"\n')
     for d in ("c2s", "s2c"):
         for upto, weight in size_buckets(sizes[d], mtu):
             w(f"\n[[size.{d}.bucket]]\n")
@@ -126,6 +139,7 @@ def emit(name, mtu, sizes, times, out):
         if qs:
             w(f"\n[iat.{d}]\n")
             w("quantiles_ms = [" + ", ".join(str(q) for q in qs) + "]\n")
+            w("levels       = [" + ", ".join(str(q) for q in IAT_Q) + "]\n")
 
 
 def main():
@@ -133,7 +147,7 @@ def main():
     ap.add_argument("csv", help="capture CSV from extract.py")
     ap.add_argument("-o", "--out", help="output .toml (default: stdout)")
     ap.add_argument("--name", default="cover", help="profile name label")
-    ap.add_argument("--mtu", type=int, default=DEFAULT_MTU, help="MTU / max bucket bound")
+    ap.add_argument("--mtu", type=int, default=DEFAULT_MTU, help="largest IP packet / max bucket bound (default %(default)s)")
     a = ap.parse_args()
 
     sizes, times = read_csv(a.csv)

@@ -84,7 +84,18 @@ func DialUDP(server string, cfg DatagramLinkConfig) (*DatagramLink, error) {
 	return l, nil
 }
 
-func (l *DatagramLink) Props() LinkProps { return LinkProps{MTU: l.mtu} }
+func (l *DatagramLink) Props() LinkProps {
+	return LinkProps{MTU: l.mtu, HeaderOverhead: l.headerOverhead()}
+}
+
+// headerOverhead reports the UDP/IP header bytes for the current remote. It
+// follows roaming: an IPv4 (or v4-mapped) peer gets 28, an IPv6 peer 48.
+func (l *DatagramLink) headerOverhead() int {
+	if r := l.remote.Load(); r != nil && r.Addr().Is6() && !r.Addr().Is4In6() {
+		return UDPHeader + IPv6Header
+	}
+	return UDPHeader + IPv4Header
+}
 
 // Conn is the underlying socket.
 func (l *DatagramLink) Conn() PacketConn { return l.conn }
