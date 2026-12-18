@@ -66,12 +66,26 @@ func (e *env) clientCfg() ClientConfig {
 }
 
 // recLink wraps a link, records written packets and can drop some.
+// recLink records what a client writes to the wire. Packets are masked
+// there; drop and packets() see them unmasked (via mask, the node's header
+// mask), so tests can select by type as if the wire were plain.
 type recLink struct {
 	transport.Link
+	mask    *headerMask
 	mu      sync.Mutex
 	written [][]byte
 	drop    func(i int, p []byte) bool
 	n       int
+}
+
+// peek returns an unmasked copy of a wire packet, or nil if it does not
+// unmask (packetType(nil) == 0).
+func peek(m *headerMask, p []byte) []byte {
+	c := append([]byte(nil), p...)
+	if m == nil || !m.unmask(c) {
+		return nil
+	}
+	return c
 }
 
 func (l *recLink) WritePacket(ctx context.Context, p []byte) error {
@@ -79,7 +93,7 @@ func (l *recLink) WritePacket(ctx context.Context, p []byte) error {
 	i := l.n
 	l.n++
 	l.written = append(l.written, append([]byte(nil), p...))
-	drop := l.drop != nil && l.drop(i, p)
+	drop := l.drop != nil && l.drop(i, peek(l.mask, p))
 	l.mu.Unlock()
 	if drop {
 		return nil
@@ -94,7 +108,7 @@ func (l *recLink) WritePackets(ctx context.Context, ps [][]byte) error {
 		i := l.n
 		l.n++
 		l.written = append(l.written, append([]byte(nil), p...))
-		drop := l.drop != nil && l.drop(i, p)
+		drop := l.drop != nil && l.drop(i, peek(l.mask, p))
 		l.mu.Unlock()
 		if !drop {
 			keep = append(keep, p)
@@ -111,7 +125,7 @@ func (l *recLink) packets(typ byte) [][]byte {
 	defer l.mu.Unlock()
 	var out [][]byte
 	for _, p := range l.written {
-		if packetType(p) == typ {
+		if packetType(peek(l.mask, p)) == typ {
 			out = append(out, p)
 		}
 	}
@@ -124,7 +138,7 @@ func (e *env) dial(t *testing.T, cfg ClientConfig, drop func(int, []byte) bool) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	rl := &recLink{Link: l, drop: drop}
+	rl := &recLink{Link: l, drop: drop, mask: newHeaderMask(e.srvKey.Public[:])}
 	s, err := Dial(ctxT(t), rl, cfg)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
@@ -298,6 +312,7 @@ func TestRoaming(t *testing.T) {
 	// The client "moves": a fresh authenticated packet arrives from a new socket.
 	var pt []byte
 	pt, _ = frame.Append(pt, &frame.Frame{Type: frame.Data, StreamID: 1, Payload: []byte("moved")})
+	pt = padDataPlaintext(pt, len(pt))
 	pkt, err := cli.seal(cli.current.Load(), nil, pt)
 	if err != nil {
 		t.Fatal(err)
@@ -311,7 +326,7 @@ func TestRoaming(t *testing.T) {
 	_ = srvSess.Send(ctx, data(1, "hi"))
 	buf := make([]byte, 2000)
 	n, _, err := newSock.ReadFrom(ctx, buf)
-	if err != nil || packetType(buf[:n]) != typeData {
+	if err != nil || packetType(peek(newHeaderMask(e.srvKey.Public[:]), buf[:n])) != typeData {
 		t.Fatalf("new address got nothing: %v", err)
 	}
 }
@@ -325,10 +340,15 @@ func TestForgedPacketDoesNotMoveAddress(t *testing.T) {
 
 	var pt []byte
 	pt, _ = frame.Append(pt, &frame.Frame{Type: frame.Data, StreamID: 1, Payload: []byte("x")})
+	pt = padDataPlaintext(pt, len(pt))
 	pkt, _ := cli.seal(cli.current.Load(), nil, pt)
-	pkt[len(pkt)-1] ^= 1 // break the tag
+	// Break the AEAD, not the mask: flip a ciphertext byte outside the mask
+	// sample, so the packet still unmasks and routes and only the tag check
+	// can stop it.
+	pkt[dataHeaderSize] ^= 1
+	invalid := srvSess.Stats().Invalid
 	rawSend(t, e, pkt)
-	time.Sleep(100 * time.Millisecond)
+	waitFor(t, func() bool { return srvSess.Stats().Invalid > invalid })
 	if after := srvSess.link.(*transport.DatagramLink).Remote(); after != before {
 		t.Fatalf("forged packet moved peer from %v to %v", before, after)
 	}
@@ -643,17 +663,26 @@ func TestStreamLinkHandshake(t *testing.T) {
 	srvLink := transport.NewStreamLink(b)
 	go func() {
 		pkt, err := srvLink.ReadPacket(context.Background())
-		if err != nil || packetType(pkt) != typeInit {
+		if err != nil {
+			return
+		}
+		m := newHeaderMask(srvKey.Public[:])
+		if !m.unmask(pkt) {
+			return
+		}
+		body := handshakeBody(pkt, typeInit, initSize)
+		if body == nil {
 			return
 		}
 		hs, _ := crypto.NewHandshake(crypto.Config{Prologue: prologue, Static: srvKey})
-		payload, _, _, err := hs.ReadMessage(nil, pkt[initHeaderSize:])
+		payload, _, _, err := hs.ReadMessage(nil, body[initHeaderSize:])
 		if err != nil {
 			return
 		}
 		hdr := []byte{typeResp, 0, 0, 0}
 		hdr = append(hdr, payload[8:12]...)
 		msg, _, _, _ := hs.WriteMessage(hdr, []byte{0, 0, 0, 7})
+		msg, _ = m.finishHandshake(msg, nil)
 		_ = srvLink.WritePacket(context.Background(), msg)
 	}()
 	s, err := Dial(ctxT(t), transport.NewStreamLink(a), ClientConfig{

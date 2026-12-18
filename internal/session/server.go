@@ -91,6 +91,8 @@ type Server struct {
 	unknownSession                                   atomic.Uint64
 
 	hs *hsLimiter // handshake admission rate limiter (УС-04)
+
+	mask *headerMask // header masking keyed by our static public key
 }
 
 // ServerStats is a snapshot of the server's counters.
@@ -165,6 +167,7 @@ func NewServer(conn transport.PacketConn, cfg ServerConfig) (*Server, error) {
 		accept:     make(chan *Session, cfg.AcceptQueue),
 		done:       make(chan struct{}),
 		hs:         newHSLimiter(cfg.HandshakeRate, cfg.HandshakeBurst, cfg.Now),
+		mask:       newHeaderMask(cfg.Static.Public[:]),
 	}, nil
 }
 
@@ -193,6 +196,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		var last *Session
 		for _, d := range dgs {
 			pkt := d.Data
+			if !s.mask.unmask(pkt) {
+				continue // not ours: random bytes, a probe, another protocol
+			}
 			switch packetType(pkt) {
 			case typeInit:
 				s.handleInit(ctx, pkt, d.Addr)
@@ -219,7 +225,8 @@ func (s *Server) Serve(ctx context.Context) error {
 }
 
 func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort) {
-	if len(pkt) != initSize {
+	body := handshakeBody(pkt, typeInit, initSize)
+	if body == nil {
 		s.hsBad.Add(1)
 		return
 	}
@@ -242,7 +249,7 @@ func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort
 	}
 	// Note: this costs two X25519 operations before the client is known;
 	// the DoS cookie (УС-04) will gate it under load.
-	payload, _, _, err := hs.ReadMessage(nil, pkt[initHeaderSize:])
+	payload, _, _, err := hs.ReadMessage(nil, body[initHeaderSize:])
 	if err != nil || len(payload) != initPayloadSize {
 		s.hsBad.Add(1)
 		return
@@ -294,6 +301,9 @@ func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort
 	hdr := []byte{typeResp, 0, 0, 0, 0, 0, 0, 0}
 	binary.BigEndian.PutUint32(hdr[4:], clientIndex)
 	msg, send, recv, err := hs.WriteMessage(hdr, rp[:])
+	if err == nil {
+		msg, err = s.mask.finishHandshake(msg, s.cfg.Rand)
+	}
 	if err != nil {
 		s.releaseIndex(local)
 		return
@@ -311,7 +321,7 @@ func (s *Server) handleInit(ctx context.Context, pkt []byte, from netip.AddrPort
 		local: local, remote: clientIndex, peer: peer,
 		send: send, recv: recv, link: link,
 		timers: s.cfg.Timers, queue: s.cfg.QueueSize, now: s.cfg.Now,
-		pad: s.cfg.Pad,
+		pad: s.cfg.Pad, mask: s.mask,
 	})
 	sess.onClose = append(sess.onClose, func() { s.forget(sess) })
 	sess.onRetire = func(idx uint32) { s.forgetIndex(idx, sess) }
@@ -357,6 +367,9 @@ func (s *Server) attachNext(ctx context.Context, existing *Session, hs *crypto.H
 	hdr := []byte{typeResp, 0, 0, 0, 0, 0, 0, 0}
 	binary.BigEndian.PutUint32(hdr[4:], clientIndex)
 	msg, send, recv, err := hs.WriteMessage(hdr, rp[:])
+	if err == nil {
+		msg, err = s.mask.finishHandshake(msg, s.cfg.Rand)
+	}
 	if err != nil {
 		s.releaseIndex(local)
 		return

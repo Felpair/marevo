@@ -25,7 +25,7 @@ func TestCoverPacketsEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rl := &recLink{Link: udp}
+	rl := &recLink{Link: udp, mask: newHeaderMask(e.srvKey.Public[:])}
 	shaped := tmpl.Wrap(rl)
 	cfg := e.clientCfg()
 	cfg.Pad = func(int, int) int { return ptTarget }

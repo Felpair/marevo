@@ -8,8 +8,10 @@ import (
 	"github.com/Felpair/marevo/internal/frame"
 )
 
-// Packet types. The first 4 bytes of every packet are type + 3 reserved
-// zero bytes; packets with non-zero reserved bytes are dropped.
+// Packet types. On the wire every packet is masked (mask.go); the layouts
+// below are the unmasked form. The first byte is the type; byte 1 is
+// reserved (zero); in handshake messages bytes 2..3 carry the padding
+// length, in data packets they are reserved (zero).
 const (
 	typeInit   byte = 1 // client → server, Noise message 1
 	typeResp   byte = 2 // server → client, Noise message 2
@@ -19,11 +21,12 @@ const (
 
 // Packet layouts (all integers big-endian):
 //
-//	init: type rsv[3] | noise msg1 = e(32) s(32+16) payload(13+16)
+//	init: type rsv pad(2) | noise msg1 = e(32) s(32+16) payload(13+16) | random(pad)
 //	      payload = client timestamp unix-nanos(8) | client index(4) | flags(1)
-//	resp: type rsv[3] | receiver = client index(4) | noise msg2 = e(32) payload(4+16)
+//	resp: type rsv pad(2) | receiver = client index(4) | noise msg2 = e(32) payload(4+16) | random(pad)
 //	      payload = server index(4)
 //	data: type rsv[3] | receiver index(4) | counter(8) | AEAD(frames) | tag(16)
+//	      frames are padded to at least minDataPlaintext bytes
 //
 // Session indexes and the init flags travel inside the encrypted handshake
 // payloads, so they are authenticated; the cleartext receiver index only
@@ -52,12 +55,24 @@ const (
 	rejectAfterMessages = 1 << 60
 )
 
-// prologue binds the frame format version into the handshake: peers with
-// different versions fail the handshake instead of misparsing frames.
-var prologue = []byte(fmt.Sprintf("marevo/%d", frame.Version))
+// prologue binds the frame format and wire version into the handshake:
+// peers with different versions fail the handshake instead of misparsing.
+// "m1" is the masked wire format (mask.go).
+var prologue = []byte(fmt.Sprintf("marevo/%d/m1", frame.Version))
 
+// packetType reports the type of an unmasked packet, or 0 if its reserved
+// bytes are wrong.
 func packetType(p []byte) byte {
-	if len(p) < 4 || p[1]|p[2]|p[3] != 0 {
+	if len(p) < 4 || p[1] != 0 {
+		return 0
+	}
+	switch p[0] {
+	case typeData:
+		if p[2]|p[3] != 0 {
+			return 0
+		}
+	case typeInit, typeResp:
+	default:
 		return 0
 	}
 	return p[0]

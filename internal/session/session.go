@@ -153,6 +153,9 @@ type Session struct {
 	// pad up to (via a PADDING frame, before sealing). nil means no
 	// padding: the send path is byte-identical to a build without obfs.
 	pad PadFunc
+	// mask masks every packet this session sends and unmasks what its
+	// link reader receives (mask.go). Never nil.
+	mask *headerMask
 
 	state    atomic.Int32
 	in       chan []frame.Frame
@@ -200,6 +203,7 @@ type sessionParams struct {
 	now           func() time.Time
 	pad           PadFunc
 	rekeyLinger   time.Duration // how long a retired pair still receives; default 5s
+	mask          *headerMask   // required: header masking (mask.go)
 }
 
 // defaultRekeyLinger is how long the old key pair keeps receiving after a
@@ -220,6 +224,7 @@ func newSession(p sessionParams) *Session {
 		timers:      p.timers.withDefaults(),
 		now:         p.now,
 		pad:         p.pad,
+		mask:        p.mask,
 		rekeyLinger: p.rekeyLinger,
 		// Every batch holds at least one frame, so a channel as long as
 		// the frame limit never blocks; the limit itself is enforced by
@@ -268,6 +273,7 @@ func (s *Session) makeCover() ([]byte, error) {
 	if m := s.MaxFramesSize(); size > m {
 		size = m
 	}
+	size = max(size, minDataPlaintext)
 	ptb := getBuf()
 	defer putBuf(ptb)
 	pt, err := frame.AppendPadding((*ptb)[:0], size)
@@ -479,6 +485,7 @@ func (s *Session) sendFrames(ctx context.Context, expectReply bool, frames ...fr
 		return ErrTooLarge
 	}
 	pt = s.padTo(pt, len(pt))
+	pt = padDataPlaintext(pt, len(pt))
 	outb := getBuf()
 	defer putBuf(outb)
 	pkt, err := s.seal(kp, (*outb)[:0], pt)
@@ -514,8 +521,16 @@ func (s *Session) seal(kp *keypair, dst, pt []byte) ([]byte, error) {
 func (s *Session) sealN(kp *keypair, dst []byte, n uint64, pt []byte) ([]byte, error) {
 	var hdr [dataHeaderSize]byte
 	putDataHeader(hdr[:], kp.remoteIdx, n)
+	start := len(dst)
 	dst = append(dst, hdr[:]...)
-	return kp.send.EncryptWithNonce(dst, n, hdr[:], pt)
+	out, err := kp.send.EncryptWithNonce(dst, n, hdr[:], pt)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.mask.mask(out[start:]); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // SendBatch sends every frame in its own packet, all handed to the link in
@@ -560,6 +575,7 @@ func (s *Session) SendBatch(ctx context.Context, frames []frame.Frame) error {
 		// Optional per-datagram size padding (obfs): extend this packet's
 		// plaintext (the arena tail from start) toward the padder's target.
 		sb.pt = s.padTo(sb.pt, plen)
+		sb.pt = padDataPlaintext(sb.pt, len(sb.pt)-start)
 		plen = len(sb.pt) - start
 		sb.jobs = append(sb.jobs, sealJob{nonce: first + uint64(i), ptOff: start, ptLen: plen})
 	}

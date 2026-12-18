@@ -95,6 +95,7 @@ func Dial(ctx context.Context, link transport.Link, cfg ClientConfig) (*Session,
 		return nil, err
 	}
 
+	mask := newHeaderMask(cfg.ServerStatic)
 	var (
 		local uint32
 		hs    *crypto.HandshakeState
@@ -125,6 +126,9 @@ func Dial(ctx context.Context, link transport.Link, cfg ClientConfig) (*Session,
 			if msg, _, _, err = hs.WriteMessage([]byte{typeInit, 0, 0, 0}, payload[:]); err != nil {
 				return fail(err)
 			}
+			if msg, err = mask.finishHandshake(msg, cfg.Rand); err != nil {
+				return fail(err)
+			}
 		}
 		if err := link.WritePacket(hctx, msg); err != nil {
 			if hctx.Err() != nil {
@@ -134,7 +138,7 @@ func Dial(ctx context.Context, link transport.Link, cfg ClientConfig) (*Session,
 		}
 
 		actx, acancel := context.WithTimeout(hctx, retry)
-		remote, send, recv, err := awaitResponse(actx, link, hs, local)
+		remote, send, recv, err := awaitResponse(actx, link, mask, hs, local)
 		acancel()
 		if err != nil {
 			if errors.Is(err, errBadResponse) {
@@ -155,7 +159,7 @@ func Dial(ctx context.Context, link transport.Link, cfg ClientConfig) (*Session,
 			send: send, recv: recv,
 			link: link, ownsLink: true,
 			timers: cfg.Timers, queue: cfg.QueueSize, now: cfg.Now,
-			pad: cfg.Pad, rekeyLinger: cfg.RekeyLinger,
+			pad: cfg.Pad, rekeyLinger: cfg.RekeyLinger, mask: mask,
 		})
 		if cfg.rekeyEnabled() {
 			s.attachClientRekey(cfg)
@@ -169,17 +173,20 @@ func Dial(ctx context.Context, link transport.Link, cfg ClientConfig) (*Session,
 
 var errBadResponse = errors.New("session: bad handshake response")
 
-func awaitResponse(ctx context.Context, link transport.Link, hs *crypto.HandshakeState, local uint32) (uint32, *crypto.CipherState, *crypto.CipherState, error) {
+func awaitResponse(ctx context.Context, link transport.Link, mask *headerMask, hs *crypto.HandshakeState, local uint32) (uint32, *crypto.CipherState, *crypto.CipherState, error) {
 	for {
 		pkt, err := link.ReadPacket(ctx)
 		if err != nil {
 			return 0, nil, nil, err
 		}
-		if len(pkt) != respSize || packetType(pkt) != typeResp ||
-			binary.BigEndian.Uint32(pkt[4:8]) != local {
+		if !mask.unmask(pkt) {
+			continue // noise
+		}
+		body := handshakeBody(pkt, typeResp, respSize)
+		if body == nil || binary.BigEndian.Uint32(body[4:8]) != local {
 			continue // stale response to an earlier attempt, or noise
 		}
-		payload, send, recv, err := hs.ReadMessage(nil, pkt[respHeaderSize:])
+		payload, send, recv, err := hs.ReadMessage(nil, body[respHeaderSize:])
 		if err != nil || len(payload) != respPayloadSize {
 			return 0, nil, nil, errBadResponse
 		}
@@ -203,6 +210,9 @@ func (s *Session) linkReadLoop() {
 			return
 		}
 		for _, pkt := range pkts {
+			if !s.mask.unmask(pkt) {
+				continue
+			}
 			switch {
 			case packetType(pkt) == typeData && len(pkt) >= dataHeaderSize &&
 				s.findKeypair(binary.BigEndian.Uint32(pkt[4:8])) != nil:

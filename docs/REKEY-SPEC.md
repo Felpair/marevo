@@ -32,8 +32,9 @@ of traffic, not the whole session.
 - `rejectAfterMessages = 1<<60`; past it `Send`/`Recv` return
   `ErrRekeyRequired`.
 - Data packets carry a **receiver index** (`putDataHeader(dst, receiver,
-  counter)`); the node maps index → session and allocates/frees a local
-  index per session.
+  counter)`, masked on the wire — see `internal/session/README.md`); the
+  node maps index → session and allocates/frees a local index per session.
+  A rekey init and its response are padded and masked like any handshake.
 - On connection loss the client **tears down and re-handshakes** (new
   session), which leaves a visible gap ("connection lost, reconnecting";
   the old session closes). There is **no** seamless key handover today.

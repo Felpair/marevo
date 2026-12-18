@@ -147,6 +147,9 @@ func (cr *clientRekey) startLocked(s *Session, now time.Time) {
 	binary.BigEndian.PutUint32(pl[8:12], local)
 	pl[12] = initFlagRekey
 	msg, _, _, err := hs.WriteMessage([]byte{typeInit, 0, 0, 0}, pl[:])
+	if err == nil {
+		msg, err = s.mask.finishHandshake(msg, cr.rand)
+	}
 	if err != nil {
 		cr.fail(s, now)
 		return
@@ -187,10 +190,11 @@ func (s *Session) onRekeyResp(pkt []byte) {
 	if cr.hs == nil {
 		return // no handshake in flight (already done or timed out)
 	}
-	if len(pkt) != respSize || binary.BigEndian.Uint32(pkt[4:8]) != cr.local {
+	body := handshakeBody(pkt, typeResp, respSize) // pkt already unmasked by the reader
+	if body == nil || binary.BigEndian.Uint32(body[4:8]) != cr.local {
 		return // not our response
 	}
-	payload, send, recv, err := cr.hs.ReadMessage(nil, pkt[respHeaderSize:])
+	payload, send, recv, err := cr.hs.ReadMessage(nil, body[respHeaderSize:])
 	if err != nil || len(payload) != respPayloadSize {
 		cr.fail(s, s.now())
 		return

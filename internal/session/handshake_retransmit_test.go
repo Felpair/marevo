@@ -13,12 +13,13 @@ import (
 // handshake responses only: it can delay each one and drop the first few.
 type respLink struct {
 	transport.Link
+	mask  *headerMask
 	delay time.Duration
 	drop  *atomic.Int32 // responses still to drop
 }
 
 func (l *respLink) WritePacket(ctx context.Context, p []byte) error {
-	if len(p) > 0 && p[0] == typeResp {
+	if packetType(peek(l.mask, p)) == typeResp {
 		if l.drop != nil && l.drop.Add(-1) >= 0 {
 			return nil
 		}
@@ -31,8 +32,9 @@ func retransmitEnv(t *testing.T, delay time.Duration, drop int32) *env {
 	var d atomic.Int32
 	d.Store(drop)
 	return newEnv(t, func(c *ServerConfig) {
+		m := newHeaderMask(c.Static.Public[:])
 		c.WrapLink = func(l transport.Link) transport.Link {
-			return &respLink{Link: l, delay: delay, drop: &d}
+			return &respLink{Link: l, mask: m, delay: delay, drop: &d}
 		}
 	})
 }
@@ -100,8 +102,11 @@ func TestHandshakeRepeatFromOtherAddressIsReplay(t *testing.T) {
 	var initPkt atomic.Pointer[[]byte]
 	cfg := e.clientCfg()
 	cli, _ := e.dial(t, cfg, func(_ int, p []byte) bool {
-		if len(p) > 0 && p[0] == typeInit && initPkt.Load() == nil {
+		if packetType(p) == typeInit && initPkt.Load() == nil {
+			// p is the unmasked view; the wire copy is what an observer
+			// captured: re-mask it so the replay is byte-identical.
 			cp := append([]byte(nil), p...)
+			_ = newHeaderMask(e.srvKey.Public[:]).mask(cp)
 			initPkt.Store(&cp)
 		}
 		return false

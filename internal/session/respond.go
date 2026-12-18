@@ -55,14 +55,19 @@ func Respond(ctx context.Context, link transport.Link, cfg RespondConfig) (*Sess
 	if err != nil {
 		return nil, err
 	}
-	if packetType(pkt) != typeInit || len(pkt) != initSize {
+	mask := newHeaderMask(cfg.Static.Public[:])
+	if !mask.unmask(pkt) {
+		return nil, ErrBadInit
+	}
+	body := handshakeBody(pkt, typeInit, initSize)
+	if body == nil {
 		return nil, ErrBadInit
 	}
 	hs, err := crypto.NewHandshake(crypto.Config{Prologue: prologue, Static: cfg.Static, Rand: cfg.Rand})
 	if err != nil {
 		return nil, err
 	}
-	payload, _, _, err := hs.ReadMessage(nil, pkt[initHeaderSize:])
+	payload, _, _, err := hs.ReadMessage(nil, body[initHeaderSize:])
 	if err != nil || len(payload) != initPayloadSize {
 		return nil, ErrBadInit
 	}
@@ -86,6 +91,9 @@ func Respond(ctx context.Context, link transport.Link, cfg RespondConfig) (*Sess
 	hdr := []byte{typeResp, 0, 0, 0, 0, 0, 0, 0}
 	binary.BigEndian.PutUint32(hdr[4:], clientIndex)
 	msg, send, recv, err := hs.WriteMessage(hdr, rp[:])
+	if err == nil {
+		msg, err = mask.finishHandshake(msg, cfg.Rand)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +106,7 @@ func Respond(ctx context.Context, link transport.Link, cfg RespondConfig) (*Sess
 		send: send, recv: recv,
 		link: link, ownsLink: true,
 		timers: cfg.Timers, queue: cfg.QueueSize, now: cfg.Now,
-		pad: cfg.Pad,
+		pad: cfg.Pad, mask: mask,
 	})
 	go s.linkReadLoop()
 	s.start()
