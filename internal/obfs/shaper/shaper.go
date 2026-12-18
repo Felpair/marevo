@@ -1,14 +1,22 @@
-// Package shaper implements an obfs.ObfsModule that delays outgoing
-// writes so that inter-packet gaps follow the empirical distribution
-// captured in a profile. It shapes the sending side only, and it never
-// delays a write by more than Config.MaxDelay, so session keepalive and
-// handshake timings are preserved.
+// Package shaper implements an obfs.ObfsModule that shapes the timing of
+// outgoing packets after the inter-arrival distribution captured in a
+// profile. It shapes the sending side only, and it never delays a write by
+// more than Config.MaxDelay, so session keepalive and handshake timings are
+// preserved.
 //
-// Granularity: one IAT sample per write call. A batched WritePackets
-// (the data path) is delayed as a whole, and packets inside the batch
-// are not spaced. This preserves sendmmsg/GSO and matches the "burst"
-// semantics of session.SendBatch; a per-packet shaper would live at the
-// session layer, not at Link.
+// Model: after every emission the shaper draws the gap to the next one from
+// the profile. A real write that comes earlier is held until that moment.
+// If nothing comes by then and cover is on (Config.Cover), a cover packet —
+// a sealed padding-only data packet built by the session — goes out at that
+// moment instead. With cover, while traffic is active, the gaps on the wire
+// follow the profile; without cover the shaper can only stretch gaps, and
+// what an observer sees is max(natural gap, sampled gap).
+//
+// Pacing: in "burst" mode (default) a batched WritePackets is one emission:
+// the whole batch waits for one gap and leaves together, which keeps
+// sendmmsg/GSO and throughput. In "paced" mode every packet of a batch is
+// its own emission with its own gap: closest to the profile, but throughput
+// is capped at one packet per sampled gap.
 package shaper
 
 import (
@@ -20,6 +28,7 @@ import (
 	"math"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Felpair/marevo/internal/transport"
@@ -55,7 +64,33 @@ type Config struct {
 	// Levels are the probability levels of the quantiles (see
 	// profile.IATDist.Levels); nil means a uniform grid over 0..1.
 	Levels []float64
+	// Pacing is PacingBurst (default, "") or PacingPaced.
+	Pacing string
+	// Cover, if positive, fills gaps with cover packets for this long after
+	// the last real packet; after that the link falls silent until the next
+	// real write. Zero (default) sends no cover: the shaper only delays.
+	// Cover costs bandwidth (on average one packet per mean profile gap)
+	// and needs a link whose session provides cover packets
+	// (transport.CoverSink); on other links it has no effect.
+	Cover time.Duration
 }
+
+// Pacing modes.
+const (
+	PacingBurst = "burst"
+	PacingPaced = "paced"
+)
+
+// MaxCover bounds Config.Cover. Cover is meant to bridge pauses inside an
+// active flow, not to keep an idle link busy.
+const MaxCover = time.Minute
+
+// MinCoverGap is the shortest gap before a cover packet. Profiles often
+// carry near-zero quantiles (back-to-back packets in the capture); taken
+// literally they would turn the cover loop into a flood. Real bursts still
+// produce short gaps; only cover is held to this floor (at most 5000 cover
+// packets per second, and only within Config.Cover of real traffic).
+const MinCoverGap = 200 * time.Microsecond
 
 // Template is an immutable, per-session factory for a shaper. It is the
 // obfs.ObfsModule implementation: NewTemplate validates the configuration
@@ -65,6 +100,8 @@ type Template struct {
 	levels    []float64 // nil = uniform grid
 	maxDelay  time.Duration
 	seed      uint64 // 0 = random per link
+	paced     bool
+	cover     time.Duration
 }
 
 // NewTemplate validates quantilesMS and cfg. quantilesMS holds empirical
@@ -86,11 +123,21 @@ func NewTemplate(quantilesMS []float64, cfg Config) (*Template, error) {
 	if cfg.MaxDelay > MaxDelayLimit {
 		return nil, fmt.Errorf("shaper: MaxDelay %v exceeds hard limit %v", cfg.MaxDelay, MaxDelayLimit)
 	}
+	switch cfg.Pacing {
+	case "", PacingBurst, PacingPaced:
+	default:
+		return nil, fmt.Errorf("shaper: pacing %q: want %q or %q", cfg.Pacing, PacingBurst, PacingPaced)
+	}
+	if cfg.Cover < 0 || cfg.Cover > MaxCover {
+		return nil, fmt.Errorf("shaper: cover %v out of range 0..%v", cfg.Cover, MaxCover)
+	}
 	return &Template{
 		quantiles: quantilesMS,
 		levels:    cfg.Levels,
 		maxDelay:  cfg.MaxDelay,
 		seed:      cfg.Seed,
+		paced:     cfg.Pacing == PacingPaced,
+		cover:     cfg.Cover,
 	}, nil
 }
 
@@ -124,9 +171,13 @@ func (t *Template) WrapWithSeed(next transport.Link, seed uint64) transport.Link
 		quantiles: t.quantiles,
 		levels:    t.levels,
 		maxDelay:  t.maxDelay,
+		paced:     t.paced,
+		coverFor:  t.cover,
 		rng:       rand.New(rand.NewSource(int64(seed))),
 		now:       time.Now,
 		sleep:     sleepContext,
+		kick:      make(chan struct{}, 1),
+		done:      make(chan struct{}),
 	}
 }
 
@@ -135,10 +186,25 @@ type shaper struct {
 	quantiles []float64
 	levels    []float64
 	maxDelay  time.Duration
+	paced     bool
+	coverFor  time.Duration
 
+	// mu serialises emissions (real writes and cover) into one stream of
+	// shaped gaps; the Link contract allows concurrent writers. It is held
+	// across the sleep and the write. It is never held while calling the
+	// cover source, which takes session locks.
 	mu       sync.Mutex
-	lastSend time.Time
+	lastEmit time.Time     // last packet (real or cover) handed to next
+	lastReal time.Time     // last real write
+	gap      time.Duration // drawn gap from lastEmit to the next emission
+	emits    uint64        // emission counter, to detect a lost cover slot
 	rng      *rand.Rand
+
+	cover     atomic.Pointer[transport.CoverSource]
+	coverRun  atomic.Bool
+	kick      chan struct{} // wakes the cover loop after a real write
+	done      chan struct{}
+	closeOnce sync.Once
 
 	// Testing hooks; Wrap always sets them, so the zero value is unusable.
 	now   func() time.Time
@@ -146,17 +212,19 @@ type shaper struct {
 }
 
 func (s *shaper) WritePacket(ctx context.Context, p []byte) error {
-	if err := s.wait(ctx); err != nil {
-		return err
-	}
-	return s.next.WritePacket(ctx, p)
+	return s.emit(ctx, func() error { return s.next.WritePacket(ctx, p) })
 }
 
 func (s *shaper) WritePackets(ctx context.Context, ps [][]byte) error {
-	if err := s.wait(ctx); err != nil {
-		return err
+	if !s.paced || len(ps) <= 1 {
+		return s.emit(ctx, func() error { return s.next.WritePackets(ctx, ps) })
 	}
-	return s.next.WritePackets(ctx, ps)
+	for _, p := range ps {
+		if err := s.emit(ctx, func() error { return s.next.WritePacket(ctx, p) }); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *shaper) ReadPacket(ctx context.Context) ([]byte, error) {
@@ -168,37 +236,124 @@ func (s *shaper) ReadPackets(ctx context.Context) ([][]byte, error) {
 }
 
 func (s *shaper) Props() transport.LinkProps { return s.next.Props() }
-func (s *shaper) Close() error               { return s.next.Close() }
 
-// wait delays so that the gap since the previous write is at least one
-// IAT sample, clamped by maxDelay. The first write is not delayed: the
-// "previous packet" before a fresh session belongs to a different flow.
-//
-// wait holds mu across the sleep so that concurrent writes are serialised
-// into a single stream of IAT-shaped gaps rather than racing; the Link
-// contract allows concurrent WritePacket callers.
-func (s *shaper) wait(ctx context.Context) error {
+func (s *shaper) Close() error {
+	s.closeOnce.Do(func() { close(s.done) })
+	return s.next.Close()
+}
+
+// SetCover implements transport.CoverSink. The session calls it with its
+// cover source when it starts and with nil when it closes. Non-blocking.
+func (s *shaper) SetCover(src transport.CoverSource) {
+	if src == nil {
+		s.cover.Store(nil)
+		s.wake()
+		return
+	}
+	s.cover.Store(&src)
+	if s.coverFor > 0 && s.coverRun.CompareAndSwap(false, true) {
+		go s.coverLoop()
+	}
+}
+
+func (s *shaper) wake() {
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+}
+
+// emit performs one real emission: it waits until the drawn gap since the
+// previous emission has passed, writes, and draws the next gap. The first
+// write is not delayed: the "previous packet" before a fresh session
+// belongs to a different flow.
+func (s *shaper) emit(ctx context.Context, write func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
+	if !s.lastEmit.IsZero() {
+		if d := s.lastEmit.Add(s.gap).Sub(s.now()); d > 0 {
+			if err := s.sleep(ctx, d); err != nil {
+				return err
+			}
+		}
+	}
+	if err := write(); err != nil {
+		return err
+	}
 	now := s.now()
-	var d time.Duration
-	if !s.lastSend.IsZero() {
-		iat := SampleIAT(s.quantiles, s.levels, s.rng)
-		if iat > s.maxDelay {
-			iat = s.maxDelay
-		}
-		if elapsed := now.Sub(s.lastSend); elapsed < iat {
-			d = iat - elapsed
-		}
-	}
-	if d > 0 {
-		if err := s.sleep(ctx, d); err != nil {
-			return err
-		}
-	}
-	s.lastSend = s.now()
+	s.lastEmit, s.lastReal = now, now
+	s.advance()
+	s.wake()
 	return nil
+}
+
+// advance draws the next gap; mu held.
+func (s *shaper) advance() {
+	iat := SampleIAT(s.quantiles, s.levels, s.rng)
+	if iat > s.maxDelay {
+		iat = s.maxDelay
+	}
+	s.gap = iat
+	s.emits++
+}
+
+// coverLoop sends a cover packet whenever a drawn gap runs out with no real
+// write, for coverFor after the last real write. It runs while a cover
+// source is set and the link is open, one goroutine per link.
+func (s *shaper) coverLoop() {
+	defer s.coverRun.Store(false)
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	for {
+		srcp := s.cover.Load()
+		if srcp == nil {
+			return
+		}
+		s.mu.Lock()
+		active := !s.lastReal.IsZero() && s.now().Sub(s.lastReal) < s.coverFor
+		due := s.lastEmit.Add(max(s.gap, MinCoverGap))
+		slot := s.emits
+		s.mu.Unlock()
+
+		if !active {
+			// Idle: wait for the next real write (or shutdown).
+			select {
+			case <-s.kick:
+				continue
+			case <-s.done:
+				return
+			}
+		}
+		if d := due.Sub(s.now()); d > 0 {
+			timer.Reset(d)
+			select {
+			case <-timer.C:
+			case <-s.kick:
+				if !timer.Stop() {
+					<-timer.C
+				}
+				continue // a real write moved the schedule
+			case <-s.done:
+				return
+			}
+		}
+
+		// Build outside mu: the source seals with session keys and may take
+		// session locks that are also held around link writes.
+		pkt, err := (*srcp)()
+		if err != nil {
+			s.cover.CompareAndSwap(srcp, nil)
+			return // session closed
+		}
+		s.mu.Lock()
+		if s.emits == slot { // nobody emitted meanwhile: the slot is ours
+			if err := s.next.WritePacket(context.Background(), pkt); err == nil {
+				s.lastEmit = s.now()
+				s.advance()
+			}
+		}
+		s.mu.Unlock()
+	}
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

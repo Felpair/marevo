@@ -234,6 +234,9 @@ func TestObfsParamsValidation(t *testing.T) {
 		{ProfileFile: "p.toml", Modules: []string{"shaper"}, Params: map[string]string{"max_delay_ms": "fast"}},
 		{ProfileFile: "p.toml", Modules: []string{"shaper"}, Params: map[string]string{"max_delay_ms": "-5"}},
 		{ProfileFile: "p.toml", Modules: []string{"shaper"}, Params: map[string]string{"seed": "x"}},
+		{ProfileFile: "p.toml", Modules: []string{"shaper"}, Params: map[string]string{"pacing": "smooth"}},
+		{ProfileFile: "p.toml", Modules: []string{"shaper"}, Params: map[string]string{"cover_ms": "-1"}},
+		{ProfileFile: "p.toml", Modules: []string{"shaper"}, Params: map[string]string{"cover_ms": "61000"}},
 	}
 	for i, o := range bad {
 		var e errs
@@ -243,7 +246,7 @@ func TestObfsParamsValidation(t *testing.T) {
 		}
 	}
 	var e errs
-	Obfs{ProfileFile: "p.toml", Modules: []string{"shaper"}, Params: map[string]string{"max_delay_ms": "50", "seed": "1"}}.validate(&e)
+	Obfs{ProfileFile: "p.toml", Modules: []string{"shaper"}, Params: map[string]string{"max_delay_ms": "50", "seed": "1", "pacing": "paced", "cover_ms": "2000"}}.validate(&e)
 	if len(e) != 0 {
 		t.Errorf("valid params rejected: %v", e)
 	}

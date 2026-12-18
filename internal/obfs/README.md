@@ -13,7 +13,7 @@ is an exact no-op, so the wire is byte-identical to a build without obfs and
 | Point | Where | What plugs in | Status |
 |-------|-------|---------------|--------|
 | **Per-datagram size padding** | `session.SendBatch` / `sendFrames`, before sealing | a `profile`-driven pad target | **wired** (see below) |
-| **`ObfsModule`** | wraps a `transport.Link` | timing shaper (`builtin`), later cover packets | **wired**: `obfs.Chain` over every link (UDP, h2, stream), fresh per dial |
+| **`ObfsModule`** | wraps a `transport.Link` | timing shaper with cover packets (`builtin`) | **wired**: `obfs.Chain` over every link (UDP, h2, stream), fresh per dial |
 | **`StreamObfuscator`** | wraps the `net.Conn` under `NewStreamLink` | lyrebird obfs4 | **wired** for `transport = "stream"`; the obfs4 adapter itself is not written yet |
 
 Padding sits *inside* encryption (PADDING frames, pre-seal) so sizes are
@@ -99,14 +99,43 @@ obfuscators are yours.
 
 ## Timing shaper (`builtin`, module name `"shaper"`)
 
-A delay-only `Link` wrapper: before each write it samples a target gap from
-the profile's IAT quantiles (inverse piecewise-linear CDF at the profile's
-`levels`) and waits until at least that long after the previous write,
-capped by `max_delay_ms` (≤ 500). A batch is delayed as a whole. Being
-delay-only, it can stretch gaps but never shorten them: the gaps it emits
-are `max(natural, sampled)`, so it imitates the cover exactly only when the
-tunnel is busier than the cover. Filling in the missing packets (cover
-traffic) is the next step.
+Off unless listed in `modules`. After every packet it draws the gap to the
+next one from the profile's IAT quantiles (inverse piecewise-linear CDF at
+the profile's `levels`), capped by `max_delay_ms` (≤ 500). A real write that
+comes earlier is held until then.
+
+**Cover (`cover_ms`, default 0 = off).** If no real packet is ready when the
+gap runs out, a cover packet goes out instead: an ordinary sealed data
+packet holding one PADDING frame, built by the session (the shaper sits
+below encryption and hands the job up through `transport.CoverSink`). The
+receiver skips it. Cover runs for `cover_ms` after the last real packet,
+then the link goes quiet until the next one; gaps before cover are at least
+200 µs, so near-zero profile quantiles cannot turn it into a flood. With
+`pad = true` and `mode = "sample"` cover sizes follow the profile too. While
+cover runs, gaps on the wire follow the profile; without it the shaper can
+only stretch gaps and the observer sees `max(natural, sampled)`. Measured
+(profile 2–10 ms, median 6 ms; real traffic every 40 ms): median wire gap
+40 ms delay-only, 6.4–7.3 ms with cover. Cost: one packet per mean profile
+gap while cover runs (here ~150 pkt/s).
+
+**Pacing (`pacing`).** `burst` (default) treats a batched write as one
+packet: the batch waits for one gap and leaves together, keeping
+sendmmsg/GSO. `paced` gives every packet its own gap: closest to the
+profile, slowest.
+
+**Throughput is bounded by the profile — on purpose.** Reproducing a cover
+service's timing means not sending faster than it does. Loopback, profile
+above, batches of 64 × 1300 B:
+
+| mode | throughput |
+|---|---|
+| no shaper | 459 MiB/s |
+| `burst` | 11.4 MiB/s (≈ batch / mean gap) |
+| `paced` | 0.19 MiB/s (≈ packet / mean gap) |
+
+So pick the cover to match the load: a profile captured during a bulk
+download has sub-millisecond gaps and leaves room for speed; one captured
+from an interactive service does not.
 
 Seeding: with `seed` unset every link draws a random seed, on the client and
 per client link on the node, so no two connections share a timing sequence.
@@ -117,8 +146,10 @@ for tests and ablations only — a repeated sequence is itself a fingerprint.
 
 - **obfs4 adapter** (`RegisterStream("obfs4", …)` wrapping lyrebird): the
   stream transport and the `StreamObfuscator` seam are in place.
-- **Cover packets**: a module that injects sealed PADDING-only packets to
-  fill gaps the delay-only shaper cannot create.
+- **Joint size×timing and burst structure**: sizes and gaps are shaped
+  independently, from marginal distributions; a classifier on their joint
+  distribution or on burst lengths can still tell them apart (plan C:
+  measure it in `analyze.py` first).
 
 ## Tests
 

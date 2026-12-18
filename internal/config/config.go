@@ -142,6 +142,14 @@ func (o Obfs) validate(e *errs) {
 			e.add("obfs.params.seed must be a non-negative integer, got %q", v)
 		}
 	}
+	if v, ok := o.Params["pacing"]; ok && v != "" && v != "burst" && v != "paced" {
+		e.add("obfs.params.pacing must be \"burst\" or \"paced\", got %q", v)
+	}
+	if v, ok := o.Params["cover_ms"]; ok && v != "" {
+		if n, err := strconv.Atoi(v); err != nil || n < 0 || n > 60000 {
+			e.add("obfs.params.cover_ms must be an integer in 0..60000, got %q", v)
+		}
+	}
 }
 
 // Rekey configures client-driven session rekeying (REKEY-SPEC.md §4). Durations

@@ -95,3 +95,17 @@ type StreamTransport interface {
 	Accept(ctx context.Context) (io.ReadWriteCloser, error)
 	io.Closer
 }
+
+// CoverSource builds one sealed cover packet: an ordinary data packet that
+// carries only padding, indistinguishable from data on the wire. It returns
+// an error once the session that provides it is closed.
+type CoverSource func() ([]byte, error)
+
+// CoverSink is implemented by Link wrappers that can send cover packets
+// (the obfs timing shaper fills gaps with them). A wrapper sits below the
+// encryption and cannot build such packets itself, so the session that owns
+// the link hands it a source when it starts and SetCover(nil) when it
+// closes. SetCover must not block.
+type CoverSink interface {
+	SetCover(CoverSource)
+}

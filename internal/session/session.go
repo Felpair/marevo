@@ -163,6 +163,7 @@ type Session struct {
 	// Traffic counters (wire bytes, headers included), read by metrics.
 	rxPackets, rxBytes atomic.Uint64
 	txPackets, txBytes atomic.Uint64
+	coverPackets       atomic.Uint64
 	invalid            atomic.Uint64 // failed authentication: forged or corrupted
 	replayed           atomic.Uint64 // repeated or too old counter
 
@@ -239,7 +240,51 @@ func newSession(p sessionParams) *Session {
 	return s
 }
 
-func (s *Session) start() { go s.keepaliveLoop() }
+func (s *Session) start() {
+	if cs, ok := s.link.(transport.CoverSink); ok {
+		cs.SetCover(s.makeCover)
+	}
+	go s.keepaliveLoop()
+}
+
+// makeCover builds one cover packet for a CoverSink below this session: a
+// data packet whose plaintext is a single PADDING frame, sized by the
+// padder (so cover follows the size profile; under mode = "sample" it is a
+// weighted draw from all buckets) or minimal without one. The receiver
+// skips PADDING, so a cover packet delivers nothing; it is counted as sent
+// traffic but never waits for a reply. It may be built and then not sent
+// (the sink found a real packet already went out): the unused counter value
+// looks like an ordinary lost packet to the peer's replay window.
+func (s *Session) makeCover() ([]byte, error) {
+	if s.State() != StateActive {
+		return nil, s.closedErr()
+	}
+	size := frame.HeaderSize
+	if s.pad != nil {
+		if t := s.pad(frame.HeaderSize, DataOverhead+s.link.Props().HeaderOverhead); t > size {
+			size = t
+		}
+	}
+	if m := s.MaxFramesSize(); size > m {
+		size = m
+	}
+	ptb := getBuf()
+	defer putBuf(ptb)
+	pt, err := frame.AppendPadding((*ptb)[:0], size)
+	if err != nil {
+		return nil, err
+	}
+	kp := s.sending.Load()
+	pkt, err := s.seal(kp, make([]byte, 0, len(pt)+DataOverhead), pt)
+	if err != nil {
+		return nil, err
+	}
+	s.txPackets.Add(1)
+	s.txBytes.Add(uint64(len(pkt)))
+	s.coverPackets.Add(1)
+	s.markSent(kp)
+	return pkt, nil
+}
 
 // PadFunc maps a packet's plaintext length to the plaintext length it should
 // be padded to. overhead is the number of bytes between plaintext and the IP
@@ -371,6 +416,10 @@ type Stats struct {
 	Generation    uint64
 	Rekeying      bool
 	KeyAge        time.Duration
+	// CoverPackets are padding-only cover packets built for the obfs
+	// shaper (included in TxPackets/TxBytes). A few may have been dropped
+	// unsent when a real packet took their slot.
+	CoverPackets uint64
 }
 
 // Stats returns the current counters; safe from any goroutine.
@@ -387,6 +436,7 @@ func (s *Session) Stats() Stats {
 		Generation:    s.generation.Load(),
 		Rekeying:      s.rekeying.Load(),
 		KeyAge:        s.KeyAge(),
+		CoverPackets:  s.coverPackets.Load(),
 	}
 }
 func (s *Session) Props() transport.LinkProps { return s.link.Props() }
@@ -692,6 +742,9 @@ func (s *Session) closeLocal(reason error) {
 		s.state.Store(int32(StateClosed))
 		s.err = reason
 		close(s.done)
+		if cs, ok := s.link.(transport.CoverSink); ok {
+			cs.SetCover(nil)
+		}
 		for _, f := range s.onClose {
 			f()
 		}

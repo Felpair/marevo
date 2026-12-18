@@ -56,7 +56,15 @@ pad = false            # per-datagram size padding
 modules = []           # datagram modules, in order, e.g. ["shaper"]
 stream = "none"        # stream-transport obfuscator; "none" = passthrough
 [obfs.params]          # params for the datagram modules
-# max_delay_ms = "50"  # shaper: cap per-write delay in ms (default 100)
+# max_delay_ms = "50"  # shaper: cap per-write delay in ms (default 100, max 500)
+# pacing = "burst"     # shaper: "burst" (default; a batch leaves together, keeps
+                       # throughput) or "paced" (one gap per packet; closest to
+                       # the profile, throughput capped by it)
+# cover_ms = "2000"    # shaper: fill gaps with padding-only cover packets for this
+                       # long after the last real packet (default 0 = off; costs
+                       # ~1 packet per mean profile gap while on). Use with
+                       # pad = true and mode = "sample" so cover sizes follow
+                       # the profile.
 # seed = "1"           # shaper: fixed PRNG seed, tests/ablation only
                        # (unset = random per link; a fixed one is a fingerprint)
 

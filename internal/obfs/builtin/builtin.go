@@ -29,7 +29,9 @@ func init() {
 
 // newShaper builds the timing shaper from the profile's IAT quantiles for
 // this side's send direction (C2S on the client, S2C on the node).
-// Params: max_delay_ms (int, ms) and seed (uint64); both optional. Leave
+// Params (all optional): max_delay_ms (int, ms), pacing ("burst" default or
+// "paced"), cover_ms (int, ms; 0 = no cover packets, the default) and seed
+// (uint64). Leave
 // seed unset in deployment: unset = random per link; a fixed seed makes the
 // timing sequence reproducible, which is for tests and ablations only.
 func newShaper(o obfs.Options) (obfs.ObfsModule, error) {
@@ -98,6 +100,16 @@ func shaperConfig(params map[string]string) (shaper.Config, error) {
 			return cfg, fmt.Errorf("shaper: max_delay_ms %q: %w", v, err)
 		}
 		cfg.MaxDelay = time.Duration(ms) * time.Millisecond
+	}
+	if v := params["pacing"]; v != "" {
+		cfg.Pacing = v // validated by shaper.NewTemplate
+	}
+	if v := params["cover_ms"]; v != "" {
+		ms, err := strconv.Atoi(v)
+		if err != nil {
+			return cfg, fmt.Errorf("shaper: cover_ms %q: %w", v, err)
+		}
+		cfg.Cover = time.Duration(ms) * time.Millisecond
 	}
 	if v := params["seed"]; v != "" {
 		s, err := strconv.ParseUint(v, 10, 64)
