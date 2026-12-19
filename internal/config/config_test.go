@@ -227,6 +227,12 @@ func TestH2Validation(t *testing.T) {
 	if _, err := cl.Validate(); err == nil {
 		t.Fatal("plain http URL accepted")
 	}
+	for fp, ok := range map[string]bool{"chrome": true, "firefox": true, "safari": true, "go": true, "netscape": false} {
+		cl, _ = LoadClient(write(t, "transport = \"h2\"\nserver_public_key = \""+k+"\"\n[h2]\nurl = \"https://example.org/\"\nfingerprint = \""+fp+"\"\n"))
+		if _, err := cl.Validate(); (err == nil) != ok {
+			t.Errorf("fingerprint %q: ok=%v, err=%v", fp, ok, err)
+		}
+	}
 }
 
 func TestObfsParamsValidation(t *testing.T) {

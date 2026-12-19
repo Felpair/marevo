@@ -19,6 +19,8 @@ ca_file = ""                   # extra CA for a self-signed node certificate
 server_name = ""               # TLS name; default: the URL's host
 cookie_name = "sid"
 knock_secret = ""              # shared passphrase (must match node); empty = weak key-derived knock
+fingerprint = "chrome"         # TLS ClientHello to send: chrome (default), firefox, safari;
+                               # "go" = Go's own TLS stack, recognisable, debugging only
 
 [tunnel]
 name = "marevo0"

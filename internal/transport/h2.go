@@ -100,7 +100,10 @@ type H2ClientConfig struct {
 	// The client sets it so reconnects go to the address its routes and
 	// kill switch were built for.
 	DialAddr string
-	Now      func() time.Time
+	// Fingerprint is the browser whose TLS ClientHello the client sends
+	// (FingerprintChrome, …; see h2_fingerprint.go). Empty: DefaultFingerprint.
+	Fingerprint string
+	Now         func() time.Time
 }
 
 // DialH2 opens one full-duplex HTTP/2 stream and returns it as a Link.
@@ -123,13 +126,11 @@ func DialH2(ctx context.Context, cfg H2ClientConfig) (Link, error) {
 	if now == nil {
 		now = time.Now
 	}
-	tr := &http2.Transport{TLSClientConfig: cfg.TLS}
-	if cfg.DialAddr != "" {
-		tr.DialTLSContext = func(ctx context.Context, network, _ string, tc *tls.Config) (net.Conn, error) {
-			d := &tls.Dialer{Config: tc}
-			return d.DialContext(ctx, network, cfg.DialAddr)
-		}
+	dialTLS, err := h2DialTLS(cfg.Fingerprint, cfg.DialAddr)
+	if err != nil {
+		return nil, err
 	}
+	tr := &http2.Transport{TLSClientConfig: cfg.TLS, DialTLSContext: dialTLS}
 
 	pr, pw := io.Pipe()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.URL, pr)

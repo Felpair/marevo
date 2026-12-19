@@ -113,8 +113,9 @@ control (R3) ──► transport
 ### HTTP/2 (h2.go, ADR-0004)
 
 Сессия внутри одного полнодуплексного потока HTTP/2, со стороны — долгий
-запрос к сайту. Только стандартная библиотека и `golang.org/x/net/http2`,
-поэтому собирается на всех платформах; пакетная обработка здесь не нужна.
+запрос к сайту. Стандартная библиотека, `golang.org/x/net/http2` и uTLS
+(`github.com/refraction-networking/utls`) для ClientHello браузера;
+собирается на всех платформах, пакетная обработка здесь не нужна.
 
 - **`DialH2(ctx, H2ClientConfig)`** открывает поток и возвращает `Link`:
   тело запроса (через `io.Pipe`) — клиент→сервер, тело ответа —
@@ -127,8 +128,18 @@ control (R3) ──► transport
   (HMAC над окном 30 с, секрет из публичного ключа узла через
   `SecretFromKey`). Не аутентификация (её делает Noise), а фильтр от
   случайных сканеров: без стука запрос видит обычный сайт.
-- TLS (сертификат, SNI, проверка) задаёт вызывающий. Отпечаток TLS не
-  подделывается и под чужой домен модуль себя не выдаёт.
+- TLS (сертификат, SNI, проверка) задаёт вызывающий.
+- **Отпечаток TLS** (`h2_fingerprint.go`). ClientHello идёт в открытом
+  виде, и `crypto/tls` из Go узнаётся по нему (JA3/JA4): «программа на Go
+  ходит по HTTP/2 на этот хост» — это и есть портрет туннеля. Поэтому клиент
+  отправляет ClientHello браузера через uTLS: `H2ClientConfig.Fingerprint`
+  = `chrome` (по умолчанию), `firefox`, `safari`; `go` — свой стек Go,
+  только для отладки. Сертификат сервера проверяется как обычно
+  (`RootCAs`, `ServerName`), ALPN обязан быть `h2`.
+- Чего это **не** закрывает: ServerHello узла — это всё ещё Go (JA3S/JA4S),
+  а не nginx. Настройки HTTP/2 и порядок псевдозаголовков (отпечаток
+  «Akamai») клиент шлёт как Go, но они внутри TLS и видны только тому, кто
+  TLS терминирует, то есть самой ноде.
 
 ### link.go
 
@@ -215,6 +226,9 @@ go test -run=^$ -fuzz=FuzzStreamLinkRead -fuzztime=30s ./internal/transport/
 | `TestWriteBatchRejectsEmpty`, `TestBatchReadCancel` | Пустая датаграмма, отмена и закрытие |
 | `TestDatagramLinkBatch`, `TestStreamLinkWritePackets` | Пакетные методы обеих связей |
 | `FuzzStreamLinkRead` | Любой поток байт не вызывает panic |
+| `TestFingerprintClientHello` | Разбор реального ClientHello: у `chrome` есть GREASE, compress_certificate, ALPS и ALPN h2/http1.1, у `firefox` — record_size_limit без GREASE; набор шифров и расширений каждого браузера отличается от Go и друг от друга |
+| `TestFingerprintTunnels` | С каждым отпечатком h2-туннель работает в обе стороны с Go-сервером; неизвестный отпечаток — ошибка |
+| `TestFingerprintRejectsWrongCert` | uTLS по-прежнему проверяет сертификат: чужой CA — отказ |
 
 ## Что дальше
 

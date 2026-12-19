@@ -174,6 +174,7 @@ func run(log *slog.Logger, cfg config.Client) error {
 				URL: res.H2URL.String(), TLS: h2tls, ServerKey: res.ServerKey[:],
 				Secret:     knock,
 				CookieName: cfg.H2.CookieName, DialAddr: nodeAddr.String(),
+				Fingerprint: cfg.H2.Fingerprint,
 			})
 			if err != nil {
 				return nil, err

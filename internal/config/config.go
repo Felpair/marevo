@@ -99,6 +99,10 @@ type ClientH2 struct {
 	// KnockSecret must match the node's; empty falls back to the public-key
 	// derived secret (not secret — see NodeH2.KnockSecret).
 	KnockSecret string `toml:"knock_secret"`
+	// Fingerprint is the browser whose TLS ClientHello the client sends:
+	// "chrome" (default), "firefox", "safari", or "go" (Go's own TLS stack,
+	// recognisable; for debugging only).
+	Fingerprint string `toml:"fingerprint"`
 }
 
 // Peer is one client allowed to connect to a node.
@@ -542,6 +546,11 @@ func (c Client) Validate() (ClientResolved, error) {
 			e.add("server must be IP:port, got %q", c.Server)
 		}
 	case "h2":
+		switch c.H2.Fingerprint {
+		case "", "chrome", "firefox", "safari", "go":
+		default:
+			e.add("h2.fingerprint must be chrome, firefox, safari or go, got %q", c.H2.Fingerprint)
+		}
 		u, err := url.Parse(c.H2.URL)
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
 			e.add("h2.url must be https://host[:port]/path, got %q", c.H2.URL)
